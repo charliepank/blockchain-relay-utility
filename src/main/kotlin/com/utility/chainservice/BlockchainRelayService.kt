@@ -199,7 +199,8 @@ class BlockchainRelayService(
                         blockchainProperties.relayer.gasPayerContractAddress,
                         web3j,
                         clientCredentials,
-                        gasProvider
+                        gasProvider,
+                        chainId
                     )
                     contract.calculateFee(exactGasCost).send()
                 } else {
@@ -309,7 +310,8 @@ class BlockchainRelayService(
                 contractAddress,
                 web3j,
                 credentials,  // Use the client credentials (required)
-                gasProvider
+                gasProvider,
+                chainId
             )
             
             // Calculate fee that will be charged by the contract
@@ -390,7 +392,8 @@ class BlockchainRelayService(
                             blockchainProperties.relayer.gasPayerContractAddress,
                             web3j,
                             clientCredentials,
-                            gasProvider
+                            gasProvider,
+                            chainId
                         )
                         contract.calculateFee(baseAmountNeeded).send()
                     } else {

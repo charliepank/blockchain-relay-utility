@@ -11,36 +11,23 @@ import org.web3j.protocol.core.RemoteCall
 import org.web3j.protocol.core.methods.response.TransactionReceipt
 import org.web3j.tx.Contract
 import org.web3j.tx.TransactionManager
+import org.web3j.tx.RawTransactionManager
 import org.web3j.tx.gas.ContractGasProvider
 import java.math.BigInteger
 
 class GasPayerContract(
     contractAddress: String,
     web3j: Web3j,
-    credentials: Credentials,
+    transactionManager: TransactionManager,
     gasProvider: ContractGasProvider
 ) : Contract(
     BINARY,
     contractAddress,
     web3j,
-    credentials,
+    transactionManager,
     gasProvider
 ) {
     
-    constructor(
-        contractAddress: String,
-        web3j: Web3j,
-        transactionManager: TransactionManager,
-        gasProvider: ContractGasProvider
-    ) : this(
-        contractAddress,
-        web3j,
-        transactionManager.fromAddress?.let { Credentials.create("0x0000000000000000000000000000000000000000000000000000000000000001") } 
-            ?: throw IllegalArgumentException("Transaction manager must have from address"),
-        gasProvider
-    ) {
-        this.transactionManager = transactionManager
-    }
 
     fun fundAndRelay(
         signerAddress: String,
@@ -108,9 +95,11 @@ class GasPayerContract(
             contractAddress: String,
             web3j: Web3j,
             credentials: Credentials,
-            gasProvider: ContractGasProvider
+            gasProvider: ContractGasProvider,
+            chainId: Long
         ): GasPayerContract {
-            return GasPayerContract(contractAddress, web3j, credentials, gasProvider)
+            val transactionManager = RawTransactionManager(web3j, credentials, chainId)
+            return GasPayerContract(contractAddress, web3j, transactionManager, gasProvider)
         }
 
         fun load(
