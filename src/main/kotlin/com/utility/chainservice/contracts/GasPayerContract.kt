@@ -13,6 +13,7 @@ import org.web3j.tx.Contract
 import org.web3j.tx.TransactionManager
 import org.web3j.tx.RawTransactionManager
 import org.web3j.tx.gas.ContractGasProvider
+import org.web3j.tx.response.PollingTransactionReceiptProcessor
 import java.math.BigInteger
 
 class GasPayerContract(
@@ -99,6 +100,25 @@ class GasPayerContract(
             chainId: Long
         ): GasPayerContract {
             val transactionManager = RawTransactionManager(web3j, credentials, chainId)
+            return GasPayerContract(contractAddress, web3j, transactionManager, gasProvider)
+        }
+
+        /**
+         * Loads the contract with a transaction manager that polls for receipts every
+         * [receiptPollingIntervalMs] ms, up to [receiptPollingAttempts] times, instead of
+         * web3j's default 15s interval.
+         */
+        fun load(
+            contractAddress: String,
+            web3j: Web3j,
+            credentials: Credentials,
+            gasProvider: ContractGasProvider,
+            chainId: Long,
+            receiptPollingIntervalMs: Long,
+            receiptPollingAttempts: Int
+        ): GasPayerContract {
+            val receiptProcessor = PollingTransactionReceiptProcessor(web3j, receiptPollingIntervalMs, receiptPollingAttempts)
+            val transactionManager = RawTransactionManager(web3j, credentials, chainId, receiptProcessor)
             return GasPayerContract(contractAddress, web3j, transactionManager, gasProvider)
         }
 

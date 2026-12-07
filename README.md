@@ -42,7 +42,7 @@ This library provides **"gas station as a service"** functionality for any EVM-c
 2. **Authentication**: System validates API key and loads client's wallet configuration  
 3. **Balance Check**: Checks user's current native token balance on target blockchain
 4. **Smart Funding**: If insufficient, transfers only the needed amount + service fee via Gas Payer Contract
-5. **Balance Confirmation**: Waits for user's balance to update before proceeding
+5. **Balance Confirmation**: Waits for user's balance to update before forwarding the signed transaction (relay path only; `conditionalFunding` treats a successful top-up receipt as success and returns its transaction hash without waiting on the balance)
 6. **Transaction Submission**: Forwards original signed transaction unchanged to blockchain
 7. **Result**: Returns transaction hash and success/failure status
 
@@ -194,6 +194,9 @@ blockchain:
     maxGasCostWei: 540000000       # Maximum total cost per transaction (security limit)
     maxGasLimit: 1000000           # Fallback maximum gas limit when no operation-specific limit is provided
     maxGasPriceMultiplier: 3       # Maximum gas price (3x current network price)
+  receipt:
+    pollingIntervalMs: 1000        # How often to poll for the gas payer contract's tx receipt (default 1000)
+    pollingAttempts: 120           # Polls before giving up (default 120, i.e. ~2 min at 1000ms)
 
 auth:
   userServiceUrl: "https://your-user-service.com"

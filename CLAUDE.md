@@ -31,7 +31,7 @@ The utility implements a plugin architecture where:
    - Calls `calculateFee(gasAmount)` to determine service fee
    - Sends `gasAmount + fee` to contract via `fundAndRelay(userAddress, gasAmount)`
    - Contract transfers `gasAmount` to user and retains fee automatically
-4. **Balance Confirmation**: Waits for user's balance to update before proceeding
+4. **Balance Confirmation**: Waits for user's balance to update before forwarding (relay path, `processTransactionWithGasTransfer`, only). The fund-wallet path (`conditionalFunding`) treats a status-1 receipt as success and returns the receipt's transaction hash without waiting on the balance, because the user may spend the gas before a later balance read
 5. **Transaction Forwarding**: Forwards original signed transaction unchanged to the blockchain
 6. **Receipt Waiting**: Monitors transaction status and provides success/failure results
 
@@ -83,6 +83,9 @@ blockchain:
     max-gas-cost-wei: 540000000  # Maximum total cost gasLimit*gasPrice in wei (default: ~$0.014)
     max-gas-limit: 1000000  # Maximum gas limit allowed (default: 1M)
     max-gas-price-multiplier: 3  # Maximum gas price as multiplier of current network price (default: 3x)
+  receipt:
+    polling-interval-ms: 1000  # Poll interval for receipts of the gas payer contract's own txs (default: 1000; web3j's own default is 15s)
+    polling-attempts: 120  # Polls before giving up (default: 120, ~2 min total)
 
 
 security:

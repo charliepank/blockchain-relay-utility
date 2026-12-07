@@ -18,7 +18,18 @@ data class BlockchainProperties(
     var rpcUrl: String = "",
     var chainId: Long = 43113,
     var relayer: RelayerProperties = RelayerProperties(),
-    var gas: GasProperties = GasProperties()
+    var gas: GasProperties = GasProperties(),
+    var receipt: ReceiptProperties = ReceiptProperties()
+)
+
+/**
+ * How this library waits for the receipt of a transaction it sends itself (the gas payer
+ * contract's fundAndRelay). web3j's own default polls every 15s, far slower than Base's ~2s blocks.
+ * Total wait before giving up is pollingIntervalMs * pollingAttempts (default 1s x 120 = 2 min).
+ */
+data class ReceiptProperties(
+    var pollingIntervalMs: Long = 1000,  // blockchain.receipt.polling-interval-ms
+    var pollingAttempts: Int = 120       // blockchain.receipt.polling-attempts
 )
 
 data class RelayerProperties(

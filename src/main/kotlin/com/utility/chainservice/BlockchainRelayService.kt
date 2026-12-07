@@ -195,13 +195,7 @@ class BlockchainRelayService(
             val serviceFee = try {
                 // Only calculate fee if we have client credentials (required for contract calls)
                 if (clientCredentials != null) {
-                    val contract = GasPayerContract.load(
-                        blockchainProperties.relayer.gasPayerContractAddress,
-                        web3j,
-                        clientCredentials,
-                        gasProvider,
-                        chainId
-                    )
+                    val contract = loadGasPayerContract(blockchainProperties.relayer.gasPayerContractAddress, clientCredentials)
                     contract.calculateFee(exactGasCost).send()
                 } else {
                     // Fallback: estimate 5% fee if no credentials available
@@ -306,13 +300,7 @@ class BlockchainRelayService(
                 )
             }
             
-            val contract = GasPayerContract.load(
-                contractAddress,
-                web3j,
-                credentials,  // Use the client credentials (required)
-                gasProvider,
-                chainId
-            )
+            val contract = loadGasPayerContract(contractAddress, credentials)
             
             // Calculate fee that will be charged by the contract
             val fee = contract.calculateFee(gasAmount).send()
@@ -353,6 +341,22 @@ class BlockchainRelayService(
         }
     }
 
+    /**
+     * Loads the gas payer contract so that receipts of its transactions are polled at the
+     * configured interval (blockchain.receipt.*), not web3j's 15s default.
+     */
+    private fun loadGasPayerContract(contractAddress: String, credentials: Credentials): GasPayerContract {
+        return GasPayerContract.load(
+            contractAddress,
+            web3j,
+            credentials,
+            gasProvider,
+            chainId,
+            blockchainProperties.receipt.pollingIntervalMs,
+            blockchainProperties.receipt.pollingAttempts
+        )
+    }
+
     suspend fun conditionalFunding(
         walletAddress: String,
         totalAmountNeededWei: BigInteger
@@ -388,13 +392,7 @@ class BlockchainRelayService(
                 // Calculate the service fee that will be charged on this amount
                 val estimatedFee = try {
                     if (clientCredentials != null) {
-                        val contract = GasPayerContract.load(
-                            blockchainProperties.relayer.gasPayerContractAddress,
-                            web3j,
-                            clientCredentials,
-                            gasProvider,
-                            chainId
-                        )
+                        val contract = loadGasPayerContract(blockchainProperties.relayer.gasPayerContractAddress, clientCredentials)
                         contract.calculateFee(baseAmountNeeded).send()
                     } else {
                         // Fallback: estimate 5% fee if no credentials available
@@ -498,21 +496,15 @@ class BlockchainRelayService(
                     )
                 }
 
-                // Wait for balance to update with retry mechanism
-                val updatedBalance = waitForBalanceUpdate(walletAddress, currentBalance, adjustedAmountNeeded)
-                if (updatedBalance == null) {
-                    logger.error("Balance update timeout after gas transfer")
-                    return TransactionResult(
-                        success = false,
-                        transactionHash = null,
-                        error = "Balance update timeout after gas transfer",
-                        contractAddress = null
-                    )
-                }
-                
-                val updatedBalanceFormatted = formatGasAmount(updatedBalance)
-                val previousBalanceFormatted = formatGasAmount(currentBalance)
-                logger.info("User balance after gas transfer: $updatedBalanceFormatted (was $previousBalanceFormatted)")
+                // A status-1 receipt proves the transfer. The balance is not waited on: the user may
+                // already be spending it (their own payment can mine before any later read).
+                logger.info("Gas top-up confirmed for $walletAddress: ${gasTransferResult.transactionHash}")
+                return TransactionResult(
+                    success = true,
+                    transactionHash = gasTransferResult.transactionHash,
+                    error = null,
+                    contractAddress = null
+                )
             } else {
                 val currentBalanceFormatted = formatGasAmount(currentBalance)
                 val totalNeededFormatted = formatGasAmount(adjustedAmountNeeded)
