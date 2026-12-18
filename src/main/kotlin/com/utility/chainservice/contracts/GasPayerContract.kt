@@ -106,7 +106,8 @@ class GasPayerContract(
         /**
          * Loads the contract with a transaction manager that polls for receipts every
          * [receiptPollingIntervalMs] ms, up to [receiptPollingAttempts] times, instead of
-         * web3j's default 15s interval.
+         * web3j's default 15s interval, and that sends the wallet's transactions one at a time
+         * (see [OneAtATimeTransactionManager]).
          */
         fun load(
             contractAddress: String,
@@ -118,7 +119,8 @@ class GasPayerContract(
             receiptPollingAttempts: Int
         ): GasPayerContract {
             val receiptProcessor = PollingTransactionReceiptProcessor(web3j, receiptPollingIntervalMs, receiptPollingAttempts)
-            val transactionManager = RawTransactionManager(web3j, credentials, chainId, receiptProcessor)
+            // One at a time per wallet: two overlapping sends otherwise sign with the same nonce.
+            val transactionManager = OneAtATimeTransactionManager(web3j, credentials, chainId, receiptProcessor)
             return GasPayerContract(contractAddress, web3j, transactionManager, gasProvider)
         }
 
