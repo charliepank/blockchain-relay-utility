@@ -578,7 +578,7 @@ The utility protects against economic attacks by validating:
 
 ### What is never sponsored
 
-Two rules are held here, where the money leaves, whoever the caller is:
+Three rules are held here, where the money leaves, whoever the caller is:
 
 1. **A transaction that sends native tokens is refused.** Gas is paid for; money is not. The
    top-up used to be sized as gas plus the transaction's own `value`: on 2026-12-22 that was
@@ -587,6 +587,12 @@ Two rules are held here, where the money leaves, whoever the caller is:
    (`eth_estimateGas`). It is refused if it would fail, if it cannot be simulated, or if it
    asks for more than `max-gas-limit-over-estimate` (default 2) times the gas it uses, because
    unused gas stays in the wallet. A wallet that already holds its gas is not simulated.
+3. **A top-up is held to what the call costs.** The top-up is at most
+   `max-top-up-over-simulated-cost` (default 3) times the gas the simulation uses at the network's
+   gas price. This bounds gas limit and gas price together: held one by one, a wallet could sign
+   just inside both and keep what it did not burn. A wallet must hold limit x price for the chain
+   to take its transaction, so the top-up cannot be smaller than the transaction signs for; a
+   transaction over the proportion is refused.
 
 A refusal's `error` begins `Not sponsored:` and one WARN line beginning `NOT SPONSORED` is logged.
 

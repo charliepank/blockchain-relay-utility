@@ -411,15 +411,15 @@ class BlockchainRelayService(
             
             // Only transfer if user doesn't have enough for the gas
             if (currentBalance < totalNeededForTransaction) {
+                // Calculate the base amount we need to transfer
+                val baseAmountNeeded = totalNeededForTransaction.subtract(currentBalance)
+
                 // Money is about to leave, so first ask the chain what this transaction would do.
-                simulationRefusal(walletAddress, decodedTx)?.let { why ->
+                simulationRefusal(walletAddress, decodedTx, baseAmountNeeded)?.let { why ->
                     logger.warn("$NOT_SPONSORED_TAG {} for {} REFUSED, nothing sent: {}", operationName, walletAddress, why)
                     return TransactionResult(success = false, transactionHash = null, error = "Not sponsored: $why", contractAddress = decodedTx.to)
                 }
 
-                // Calculate the base amount we need to transfer
-                val baseAmountNeeded = totalNeededForTransaction.subtract(currentBalance)
-                
                 // Calculate the service fee that will be charged on this amount
                 val estimatedFee = try {
                     if (clientCredentials != null) {
@@ -661,7 +661,15 @@ class BlockchainRelayService(
      *   - a call that would fail is not paid for;
      *   - nor is one that asks for far more gas than it uses. The wallet is funded for the gas
      *     LIMIT it signed, and what it does not use stays in the wallet: sign for a million,
-     *     use thirty thousand, keep the rest.
+     *     use thirty thousand, keep the rest;
+     *   - nor is one whose [topUp] is out of proportion to what the call COSTS (the gas the
+     *     simulation uses, at the network's gas price).
+     *
+     * ⚠️ THE LAST RULE IS THE ONE THAT BOUNDS THE MONEY. Gas limit and gas price each have a
+     *    limit of their own, and on 2026-12-22 a wallet signed just inside both (a 21,220-gas
+     *    call for 40,000 gas at twice the price) and was paid five times the call's cost. A
+     *    wallet must hold limit x price for the chain to take its transaction, so the top-up
+     *    cannot be made smaller than the transaction signs for: the transaction is refused.
      *
      * A simulation that cannot be run is a refusal, not a pass.
      *
@@ -672,7 +680,7 @@ class BlockchainRelayService(
      *    simulation says whatever its author wants. Which contract may be called is the
      *    calling service's check, not this one's.
      */
-    private fun simulationRefusal(sender: String, decodedTx: RawTransaction): String? {
+    private fun simulationRefusal(sender: String, decodedTx: RawTransaction, topUp: BigInteger): String? {
         val to = decodedTx.to
         if (to.isNullOrBlank()) return "the transaction is not a call to a contract."
         val used = try {
@@ -692,6 +700,17 @@ class BlockchainRelayService(
         val allowed = BigDecimal(used).multiply(BigDecimal.valueOf(blockchainProperties.gas.maxGasLimitOverEstimate)).toBigInteger()
         if (decodedTx.gasLimit > allowed) {
             return "the transaction asks for ${decodedTx.gasLimit} gas and would use about $used; up to $allowed is paid for."
+        }
+        val networkGasPrice = try {
+            web3j.ethGasPrice().send().gasPrice
+        } catch (e: Exception) {
+            logger.error("$NOT_SPONSORED_TAG could not read the network's gas price for a top-up to {}", sender, e)
+            return "the network's gas price could not be read, so the gas is not paid for. Try again."
+        }
+        val cost = used.multiply(networkGasPrice)
+        val mostPaid = BigDecimal(cost).multiply(BigDecimal.valueOf(blockchainProperties.gas.maxTopUpOverSimulatedCost)).toBigInteger()
+        if (topUp > mostPaid) {
+            return "the wallet would need $topUp wei and the call costs about $cost wei at the network's gas price; up to $mostPaid is paid for. Sign it with a gas limit and gas price nearer to what it uses."
         }
         return null
     }

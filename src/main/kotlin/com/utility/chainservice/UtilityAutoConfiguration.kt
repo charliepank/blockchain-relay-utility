@@ -44,7 +44,11 @@ data class GasProperties(
     var maxGasPriceMultiplier: Double = 3.0,  // Default: 3x current network gas price maximum
     // A wallet is topped up only for a transaction whose gas limit is at most this many times
     // what a simulation of it uses. Wallets commonly sign for 1.2x to 1.5x their own estimate.
-    var maxGasLimitOverEstimate: Double = 2.0
+    var maxGasLimitOverEstimate: Double = 2.0,
+    // A top-up is at most this many times what the call costs: the gas a simulation of it uses,
+    // at the network's gas price. It bounds gas limit and gas price TOGETHER; held one by one
+    // (2x and 5x) a wallet could be paid ten times a call's cost and keep what it did not burn.
+    var maxTopUpOverSimulatedCost: Double = 3.0
 )
 
 
