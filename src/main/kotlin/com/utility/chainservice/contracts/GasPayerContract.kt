@@ -1,5 +1,6 @@
 package com.utility.chainservice.contracts
 
+import org.web3j.abi.FunctionEncoder
 import org.web3j.abi.TypeReference
 import org.web3j.abi.datatypes.Address
 import org.web3j.abi.datatypes.Function
@@ -35,15 +36,7 @@ class GasPayerContract(
         gasAmount: BigInteger,
         weiValue: BigInteger
     ): RemoteCall<TransactionReceipt> {
-        val function = Function(
-            FUNC_FUND_AND_RELAY,
-            listOf(
-                Address(signerAddress),
-                Uint256(gasAmount)
-            ) as List<Type<*>>,
-            emptyList()
-        )
-        return executeRemoteCallTransaction(function, weiValue)
+        return executeRemoteCallTransaction(fundAndRelayFunction(signerAddress, gasAmount), weiValue)
     }
 
     fun calculateFee(gasAmount: BigInteger): RemoteCall<BigInteger> {
@@ -91,6 +84,19 @@ class GasPayerContract(
         
         // Empty binary as we're not deploying, just interacting
         const val BINARY = "0x"
+
+        private fun fundAndRelayFunction(signerAddress: String, gasAmount: BigInteger) = Function(
+            FUNC_FUND_AND_RELAY,
+            listOf(
+                Address(signerAddress),
+                Uint256(gasAmount)
+            ) as List<Type<*>>,
+            emptyList()
+        )
+
+        /** The call data of fundAndRelay, for simulating the call that [fundAndRelay] sends. */
+        fun fundAndRelayData(signerAddress: String, gasAmount: BigInteger): String =
+            FunctionEncoder.encode(fundAndRelayFunction(signerAddress, gasAmount))
 
         fun load(
             contractAddress: String,

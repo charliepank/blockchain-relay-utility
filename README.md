@@ -602,6 +602,22 @@ Simulating from the user's own address does not have that problem. A simulation 
 proof that a call is harmless: against a contract the caller wrote it says whatever its author
 wants. Which contract may be called is the calling service's check.
 
+### The gas the top-up itself is signed for
+
+The funding wallet's own transaction (`fundAndRelay` on the gas payer contract) is simulated
+from the funding wallet and signed for `top-up-gas-limit-over-estimate` (default 1.5) times the
+gas the simulation uses. It used to be signed for web3j's default of 9,000,000 gas. A chain takes
+a transaction only from a wallet holding limit x price + value, however little of the limit is
+burnt, so on 2026-12-22 a funding wallet holding enough for hundreds of top-ups could not send
+one ("insufficient funds for gas * price + value").
+
+A top-up is not sent when its simulation **fails** (the call would revert, or the funding wallet
+cannot pay for it) or **could not be run** (the node did not answer: it is not going to take the
+transaction either, and any limit signed for would be a guess). The `error` contains
+`Gas transfer not sent:` and one WARN line beginning `TOP-UP NOT SENT` is logged.
+
+The setting is under `blockchain.gas`.
+
 ## Core API Methods
 
 ### BlockchainRelayService

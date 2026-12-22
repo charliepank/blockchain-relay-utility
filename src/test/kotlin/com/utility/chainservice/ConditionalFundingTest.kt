@@ -21,6 +21,7 @@ import org.web3j.crypto.Hash
 import org.web3j.protocol.Web3j
 import org.web3j.protocol.core.Request
 import org.web3j.protocol.core.methods.response.EthCall
+import org.web3j.protocol.core.methods.response.EthEstimateGas
 import org.web3j.protocol.core.methods.response.EthGetBalance
 import org.web3j.protocol.core.methods.response.EthGetTransactionCount
 import org.web3j.protocol.core.methods.response.EthGetTransactionReceipt
@@ -67,6 +68,11 @@ class ConditionalFundingTest {
         val ethCall = EthCall().apply { result = Numeric.toHexStringWithPrefixZeroPadded(fee, 64) }
         val callRequest = requestOf(ethCall)
         whenever(web3j.ethCall(any(), any())).thenReturn(callRequest)
+
+        // the simulation of the gas payer's own transaction, which sizes its gas limit
+        val estimate = EthEstimateGas().apply { result = "0xcb20" }
+        val estimateRequest = requestOf(estimate)
+        whenever(web3j.ethEstimateGas(any())).thenReturn(estimateRequest)
 
         // nonce for the gas payer's own transaction
         val nonce = EthGetTransactionCount().apply { result = "0x1" }

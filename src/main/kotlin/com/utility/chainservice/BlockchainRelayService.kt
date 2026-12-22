@@ -324,15 +324,39 @@ class BlockchainRelayService(
                 )
             }
             
-            val contract = loadGasPayerContract(contractAddress, credentials)
-            
             // Calculate fee that will be charged by the contract
-            val fee = contract.calculateFee(gasAmount).send()
+            val fee = loadGasPayerContract(contractAddress, credentials).calculateFee(gasAmount).send()
             val totalAmount = gasAmount.add(fee)
             val feeFormatted = formatGasAmount(fee)
             val totalFormatted = formatGasAmount(totalAmount)
             logger.info("Gas transfer: amount=$gasAmountFormatted, fee=$feeFormatted, total=$totalFormatted from client wallet ${credentials.address}")
-            
+
+            // ⚠️ SIGNED FOR THE GAS IT USES, NOT FOR web3j's DEFAULT OF 9,000,000. A chain takes a
+            //    transaction only from a wallet holding limit x price + value, however little of
+            //    the limit is burnt. On 2026-12-22 the funding wallet held enough for hundreds of
+            //    top-ups and could not send one: at a 9,000,000 limit the node wanted more than
+            //    it held ("insufficient funds for gas * price + value").
+            val gasLimit = when (val limit = topUpGasLimit(credentials.address, contractAddress, userAddress, gasAmount, totalAmount)) {
+                is TopUpGasLimit.Signed -> limit.gasLimit
+                is TopUpGasLimit.WouldFail -> {
+                    logger.warn("TOP-UP NOT SENT to $userAddress, nothing spent: a simulation of it from ${credentials.address} fails: ${limit.reason}")
+                    return TransactionResult(
+                        success = false,
+                        transactionHash = null,
+                        error = "Gas transfer not sent: a simulation of it fails: ${limit.reason}"
+                    )
+                }
+                is TopUpGasLimit.NotSimulated -> {
+                    logger.warn("TOP-UP NOT SENT to $userAddress, nothing spent: it could not be simulated from ${credentials.address}: ${limit.reason}")
+                    return TransactionResult(
+                        success = false,
+                        transactionHash = null,
+                        error = "Gas transfer not sent: it could not be simulated: ${limit.reason}"
+                    )
+                }
+            }
+            val contract = loadGasPayerContract(contractAddress, credentials, signingFor(gasLimit))
+
             // Call fundAndRelay with the total amount (gas + fee)
             val receipt = contract.fundAndRelay(
                 userAddress,
@@ -365,11 +389,67 @@ class BlockchainRelayService(
         }
     }
 
+    private sealed interface TopUpGasLimit {
+        data class Signed(val gasLimit: BigInteger) : TopUpGasLimit
+        data class WouldFail(val reason: String) : TopUpGasLimit
+        data class NotSimulated(val reason: String) : TopUpGasLimit
+    }
+
+    /**
+     * The gas limit the funding wallet's own fundAndRelay is signed for:
+     * top-up-gas-limit-over-estimate times what a simulation of it uses.
+     *
+     * A simulation that FAILS (the call would revert, or the wallet cannot pay for it) means the
+     * top-up is not sent: a revert we broadcast is a revert we pay for. Nor is it sent when the
+     * simulation could not be RUN: a node that does not answer the simulation is not going to
+     * take the transaction either, and there is no limit to sign for that is not a guess.
+     */
+    private fun topUpGasLimit(
+        from: String,
+        contractAddress: String,
+        userAddress: String,
+        gasAmount: BigInteger,
+        totalAmount: BigInteger
+    ): TopUpGasLimit {
+        val estimate = try {
+            web3j.ethEstimateGas(
+                org.web3j.protocol.core.methods.request.Transaction.createFunctionCallTransaction(
+                    from, null, null, null, contractAddress, totalAmount,
+                    GasPayerContract.fundAndRelayData(userAddress, gasAmount)
+                )
+            ).send()
+        } catch (e: Exception) {
+            return TopUpGasLimit.NotSimulated(e.message ?: e.javaClass.simpleName)
+        }
+        if (estimate.hasError()) {
+            return TopUpGasLimit.WouldFail(estimate.error.message ?: "no reason given")
+        }
+        val used = estimate.amountUsed
+        val gasLimit = BigDecimal(used).multiply(BigDecimal.valueOf(blockchainProperties.gas.topUpGasLimitOverEstimate)).toBigInteger()
+        logger.info("Top-up to $userAddress: a simulation uses $used gas; signing it for $gasLimit")
+        return TopUpGasLimit.Signed(gasLimit)
+    }
+
+    /** The configured gas provider's prices, with [gasLimit] as the limit of every call. */
+    private fun signingFor(gasLimit: BigInteger): ContractGasProvider = object : ContractGasProvider {
+        override fun getGasPrice(contractFunc: String?): BigInteger = gasProvider.getGasPrice(contractFunc)
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun getGasPrice(): BigInteger = gasProvider.gasPrice
+        override fun getGasLimit(contractFunc: String?): BigInteger = gasLimit
+        @Deprecated("Deprecated in Java")
+        override fun getGasLimit(): BigInteger = gasLimit
+    }
+
     /**
      * Loads the gas payer contract so that receipts of its transactions are polled at the
      * configured interval (blockchain.receipt.*), not web3j's 15s default.
      */
-    private fun loadGasPayerContract(contractAddress: String, credentials: Credentials): GasPayerContract {
+    private fun loadGasPayerContract(
+        contractAddress: String,
+        credentials: Credentials,
+        gasProvider: ContractGasProvider = this.gasProvider
+    ): GasPayerContract {
         return GasPayerContract.load(
             contractAddress,
             web3j,

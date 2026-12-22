@@ -21,6 +21,7 @@ import org.web3j.protocol.Web3j
 import org.web3j.protocol.core.Request
 import org.web3j.protocol.core.Response
 import org.web3j.protocol.core.methods.response.EthCall
+import org.web3j.protocol.core.methods.response.EthEstimateGas
 import org.web3j.protocol.core.methods.response.EthGetBalance
 import org.web3j.protocol.core.methods.response.EthGetTransactionCount
 import org.web3j.protocol.core.methods.response.EthGetTransactionReceipt
@@ -64,6 +65,11 @@ class ConcurrentFundingNonceTest {
         whenever(web3j.ethCall(any(), any())).thenReturn(feeRequest)
         whenever(web3j.ethGetBalance(any(), anyOrNull())).thenAnswer {
             requestOf(EthGetBalance().apply { result = "0x0" })
+        }
+
+        // The simulation of each top-up, which sizes its gas limit.
+        whenever(web3j.ethEstimateGas(any())).thenAnswer {
+            requestOf(EthEstimateGas().apply { result = "0xcb20" })
         }
 
         // The count is what the chain holds when the question arrives; the answer takes a moment.

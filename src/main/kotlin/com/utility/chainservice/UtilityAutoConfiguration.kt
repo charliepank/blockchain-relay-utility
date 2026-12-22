@@ -48,7 +48,13 @@ data class GasProperties(
     // A top-up is at most this many times what the call costs: the gas a simulation of it uses,
     // at the network's gas price. It bounds gas limit and gas price TOGETHER; held one by one
     // (2x and 5x) a wallet could be paid ten times a call's cost and keep what it did not burn.
-    var maxTopUpOverSimulatedCost: Double = 3.0
+    var maxTopUpOverSimulatedCost: Double = 3.0,
+    // The funding wallet's own top-up transaction (fundAndRelay) is signed for this many times
+    // the gas a simulation of it uses. A chain takes a transaction only from a wallet holding
+    // limit x price + value, so web3j's default limit of 9,000,000 stopped a funding wallet
+    // that held enough for hundreds of top-ups from sending one (2026-12-22).
+    // A top-up whose simulation fails, or cannot be run, is not sent.
+    var topUpGasLimitOverEstimate: Double = 1.5
 )
 
 
