@@ -576,8 +576,25 @@ The utility protects against economic attacks by validating:
 - **Maximum gas limit** - Prevents excessive gas usage
 - **Maximum gas price** - Prevents paying unreasonable gas prices (based on current network price)
 
-**Why not gas estimation?** 
-Many smart contracts have access controls (e.g., "only buyer can call"), making gas estimation impossible since the funding wallet can't execute the user's transaction for estimation. Instead, the utility uses configurable limits to prevent abuse while trusting that modern wallets provide reasonable gas estimates.
+### What is never sponsored
+
+Two rules are held here, where the money leaves, whoever the caller is:
+
+1. **A transaction that sends native tokens is refused.** Gas is paid for; money is not. The
+   top-up used to be sized as gas plus the transaction's own `value`: on 2026-12-22 that was
+   used to empty a funding wallet with plain ETH transfers. Refused whatever the wallet holds.
+2. **Before a wallet is topped up, the transaction is simulated from its own sender**
+   (`eth_estimateGas`). It is refused if it would fail, if it cannot be simulated, or if it
+   asks for more than `max-gas-limit-over-estimate` (default 2) times the gas it uses, because
+   unused gas stays in the wallet. A wallet that already holds its gas is not simulated.
+
+A refusal's `error` begins `Not sponsored:` and one WARN line beginning `NOT SPONSORED` is logged.
+
+**Why simulate from the sender?** An earlier version (removed 2025-08-07) simulated from the
+funding wallet, which fails for any contract with access controls ("only buyer can call").
+Simulating from the user's own address does not have that problem. A simulation is still not
+proof that a call is harmless: against a contract the caller wrote it says whatever its author
+wants. Which contract may be called is the calling service's check.
 
 ## Core API Methods
 

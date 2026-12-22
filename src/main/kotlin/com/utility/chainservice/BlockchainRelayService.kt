@@ -32,6 +32,11 @@ class BlockchainRelayService(
 
 
     private val logger = LoggerFactory.getLogger(BlockchainRelayService::class.java)
+
+    companion object {
+        /** Every log line about refusing to sponsor a transaction starts with this. */
+        const val NOT_SPONSORED_TAG = "NOT SPONSORED"
+    }
     
     private suspend fun formatGasAmount(weiAmount: BigInteger): String {
         return try {
@@ -149,6 +154,26 @@ class BlockchainRelayService(
             val txInfo = decodeTransactionWithSender(signedTransactionHex, userWalletAddress)
             val decodedTx = txInfo.transaction
             val actualWalletAddress = txInfo.senderAddress
+
+            // ⚠️ GAS IS PAID FOR; MONEY IS NOT. A transaction that sends native tokens is never
+            //    sponsored. The top-up used to be sized as gas PLUS the transaction's own value:
+            //    on 2026-12-22 a caller handed over plain ETH transfers from a wallet that held
+            //    almost nothing, each was made up to what it was sending, and the funding wallet
+            //    was emptied in nine minutes. Refused whatever the wallet holds, so there is one
+            //    rule and no balance to race against.
+            val transactionValue = decodedTx.value ?: BigInteger.ZERO
+            if (transactionValue.signum() != 0) {
+                logger.warn(
+                    "$NOT_SPONSORED_TAG {} for {} REFUSED, nothing sent: the transaction sends {} wei to {}",
+                    operationName, actualWalletAddress, transactionValue, decodedTx.to
+                )
+                return TransactionResult(
+                    success = false,
+                    transactionHash = null,
+                    error = "Not sponsored: the transaction sends $transactionValue wei. Gas is paid for; a transaction that sends native tokens is not.",
+                    contractAddress = decodedTx.to
+                )
+            }
             
             // SECURITY: Validate gas limits against maximum allowed costs before funding
             val gasValidationResult = validateGasLimits(decodedTx, operationName, expectedGasLimit)
@@ -163,7 +188,6 @@ class BlockchainRelayService(
             }
             
             val userGasLimit = decodedTx.gasLimit
-            val transactionValue = decodedTx.value ?: BigInteger.ZERO
             
             // Calculate exact gas cost based on transaction type
             val baseGasCost = try {
@@ -209,8 +233,8 @@ class BlockchainRelayService(
             
             logger.debug("Gas cost calculation: exactGasCost=$exactGasCost, serviceFee=$serviceFee")
             
-            // Total amount needed = exact gas cost + service fee + transaction value
-            val totalAmountNeeded = exactGasCost.add(serviceFee).add(transactionValue)
+            // Total amount needed = exact gas cost + service fee. Never the transaction's value: see above.
+            val totalAmountNeeded = exactGasCost.add(serviceFee)
             
             val gasCostFormatted = formatGasAmount(exactGasCost)
             val serviceFeeFormatted = formatGasAmount(serviceFee)
@@ -220,7 +244,7 @@ class BlockchainRelayService(
             logger.info("Transaction requires: gasLimit=$userGasLimit, exactGasCost=$gasCostFormatted, serviceFee=$serviceFeeFormatted, transactionValue=$transactionValueFormatted, totalNeeded=$totalNeededFormatted")
 
             // Handle conditional funding if needed - pass exact gas cost separately
-            val fundingResult = conditionalFundingWithGas(actualWalletAddress, exactGasCost, transactionValue, clientCredentials)
+            val fundingResult = conditionalFundingWithGas(actualWalletAddress, exactGasCost, decodedTx, operationName, clientCredentials)
             if (!fundingResult.success) {
                 return TransactionResult(
                     success = false,
@@ -374,18 +398,25 @@ class BlockchainRelayService(
     private suspend fun conditionalFundingWithGas(
         walletAddress: String,
         exactGasCost: BigInteger,
-        transactionValue: BigInteger,
+        decodedTx: RawTransaction,
+        operationName: String,
         clientCredentials: Credentials?
     ): TransactionResult {
         return try {
             // Check user's current AVAX balance
             val currentBalance = web3j.ethGetBalance(walletAddress, DefaultBlockParameterName.LATEST).send().balance
             
-            // Calculate what we need for gas + transaction value
-            val totalNeededForTransaction = exactGasCost.add(transactionValue)
+            // What the wallet needs is its gas, and nothing else.
+            val totalNeededForTransaction = exactGasCost
             
-            // Only transfer if user doesn't have enough for the gas + transaction value
+            // Only transfer if user doesn't have enough for the gas
             if (currentBalance < totalNeededForTransaction) {
+                // Money is about to leave, so first ask the chain what this transaction would do.
+                simulationRefusal(walletAddress, decodedTx)?.let { why ->
+                    logger.warn("$NOT_SPONSORED_TAG {} for {} REFUSED, nothing sent: {}", operationName, walletAddress, why)
+                    return TransactionResult(success = false, transactionHash = null, error = "Not sponsored: $why", contractAddress = decodedTx.to)
+                }
+
                 // Calculate the base amount we need to transfer
                 val baseAmountNeeded = totalNeededForTransaction.subtract(currentBalance)
                 
@@ -621,6 +652,50 @@ class BlockchainRelayService(
         val senderAddress: String
     )
 
+    /**
+     * Why a wallet is not topped up for [decodedTx], or null when it may be.
+     *
+     * The transaction is simulated FROM ITS OWN SENDER (an earlier version, removed on
+     * 2025-08-07, simulated from the relayer, which fails for any call only the user may make):
+     *
+     *   - a call that would fail is not paid for;
+     *   - nor is one that asks for far more gas than it uses. The wallet is funded for the gas
+     *     LIMIT it signed, and what it does not use stays in the wallet: sign for a million,
+     *     use thirty thousand, keep the rest.
+     *
+     * A simulation that cannot be run is a refusal, not a pass.
+     *
+     * ⚠️ ONLY ASKED WHEN A TOP-UP IS NEEDED. A wallet that holds its own gas costs us nothing,
+     *    and what the services sign and pay for themselves must not start failing on an estimate.
+     *
+     * ⚠️ THIS IS NOT PROOF THE CALL IS HARMLESS. Against a contract the caller wrote, a
+     *    simulation says whatever its author wants. Which contract may be called is the
+     *    calling service's check, not this one's.
+     */
+    private fun simulationRefusal(sender: String, decodedTx: RawTransaction): String? {
+        val to = decodedTx.to
+        if (to.isNullOrBlank()) return "the transaction is not a call to a contract."
+        val used = try {
+            val estimate = web3j.ethEstimateGas(
+                org.web3j.protocol.core.methods.request.Transaction.createFunctionCallTransaction(
+                    sender, null, null, null, to, BigInteger.ZERO, decodedTx.data
+                )
+            ).send()
+            if (estimate.hasError()) {
+                return "the transaction would fail if it were sent (${estimate.error?.message ?: "no reason given"})."
+            }
+            estimate.amountUsed
+        } catch (e: Exception) {
+            logger.error("$NOT_SPONSORED_TAG could not simulate a transaction from {} to {}", sender, to, e)
+            return "the transaction could not be simulated, so its gas is not paid for. Try again."
+        }
+        val allowed = BigDecimal(used).multiply(BigDecimal.valueOf(blockchainProperties.gas.maxGasLimitOverEstimate)).toBigInteger()
+        if (decodedTx.gasLimit > allowed) {
+            return "the transaction asks for ${decodedTx.gasLimit} gas and would use about $used; up to $allowed is paid for."
+        }
+        return null
+    }
+
     private fun decodeTransactionWithSender(signedTransactionHex: String, fallbackAddress: String): DecodedTransactionInfo {
         val decodedTx = TransactionDecoder.decode(signedTransactionHex)
         val senderAddress = try {
@@ -661,10 +736,14 @@ class BlockchainRelayService(
             
             // Determine gas limit to validate against
             val gasLimitToValidate = if (expectedGasLimit > BigInteger.ZERO) {
-                // Use operation-specific limit with 20% buffer for gas price fluctuations
+                // Use operation-specific limit with 20% buffer for gas price fluctuations.
+                // ⚠️ AN EXPECTATION ONLY EVER TIGHTENS. It is the caller's own figure, so it is
+                //    never allowed to lift the configured maximum: a caller naming a huge
+                //    expectation would otherwise have no limit at all.
                 val bufferMultiplier = BigInteger.valueOf(120)
                 val divisor = BigInteger.valueOf(100)
                 expectedGasLimit.multiply(bufferMultiplier).divide(divisor)
+                    .min(BigInteger.valueOf(blockchainProperties.gas.maxGasLimit))
             } else {
                 // Fall back to configured maximum gas limit
                 BigInteger.valueOf(blockchainProperties.gas.maxGasLimit)
@@ -683,9 +762,9 @@ class BlockchainRelayService(
             
             logger.info("Gas validation: operation=$operationName, userGasLimit=$userProvidedGas, expectedGasLimit=$expectedGasLimit, maxAllowedGasLimit=$gasLimitToValidate, userGasPrice=$userGasPriceFormatted, maxGasPrice=$maxGasPriceFormatted, totalCost=$totalCostFormatted, maxCost=$maxCostFormatted")
 
-            // Check total cost - only use fallback limit if no operation-specific limit provided
-            if (expectedGasLimit == BigInteger.ZERO && totalCost > maxAllowedCost) {
-                logger.warn("Transaction exceeds maximum fallback cost: ${formatGasAmount(totalCost)} > ${formatGasAmount(maxAllowedCost)}")
+            // Check total cost, whatever the caller expects (see above: an expectation only tightens)
+            if (totalCost > maxAllowedCost) {
+                logger.warn("Transaction exceeds maximum cost: ${formatGasAmount(totalCost)} > ${formatGasAmount(maxAllowedCost)}")
                 return TransactionResult(
                     success = false,
                     transactionHash = null,
