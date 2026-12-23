@@ -4,12 +4,15 @@ import com.utility.chainservice.models.OperationGasCost
 import com.utility.chainservice.models.TransactionResult
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
-import org.springframework.web.context.request.RequestContextHolder
-import org.springframework.web.context.request.ServletRequestAttributes
+import org.web3j.abi.FunctionEncoder
+import org.web3j.abi.TypeReference
+import org.web3j.abi.datatypes.Function
+import org.web3j.abi.datatypes.generated.Uint256
 import org.web3j.crypto.Credentials
 import org.web3j.crypto.RawTransaction
 import org.web3j.crypto.SignedRawTransaction
 import org.web3j.crypto.TransactionDecoder
+import org.web3j.crypto.TransactionEncoder
 import org.web3j.protocol.Web3j
 import org.web3j.protocol.core.DefaultBlockParameterName
 import org.web3j.protocol.core.methods.request.Transaction
@@ -36,6 +39,9 @@ class BlockchainRelayService(
     companion object {
         /** Every log line about refusing to sponsor a transaction starts with this. */
         const val NOT_SPONSORED_TAG = "NOT SPONSORED"
+
+        /** What a signature adds to a transaction's size, as the L1 fee oracle counts it. */
+        private const val SIGNATURE_BYTES = 68
     }
     
     private suspend fun formatGasAmount(weiAmount: BigInteger): String {
@@ -144,7 +150,6 @@ class BlockchainRelayService(
         userWalletAddress: String, 
         signedTransactionHex: String, 
         operationName: String,
-        expectedGasLimit: BigInteger = BigInteger.ZERO,
         clientCredentials: Credentials? = null
     ): TransactionResult {
         return try {
@@ -176,7 +181,7 @@ class BlockchainRelayService(
             }
             
             // SECURITY: Validate gas limits against maximum allowed costs before funding
-            val gasValidationResult = validateGasLimits(decodedTx, operationName, expectedGasLimit)
+            val gasValidationResult = validateGasLimits(decodedTx, operationName)
             if (!gasValidationResult.success) {
                 logger.error("Gas validation failed: ${gasValidationResult.error}")
                 return TransactionResult(
@@ -206,13 +211,22 @@ class BlockchainRelayService(
                 }
             }
             
-            // Apply configured safety margin to gas funding
-            val multiplier = BigInteger.valueOf((blockchainProperties.gas.priceMultiplier * 100).toLong())
-            val exactGasCost = baseGasCost.multiply(multiplier).divide(BigInteger.valueOf(100))
-
-            val baseGasCostFormatted = formatGasAmount(baseGasCost)
-            val exactGasCostFormatted = formatGasAmount(exactGasCost)
-            logger.info("Applied gas price multiplier ${blockchainProperties.gas.priceMultiplier}x: baseGasCost=$baseGasCostFormatted, fundingAmount=$exactGasCostFormatted")
+            // ⚠️ NOTHING IS ADDED. What the wallet must hold is its gas limit at its fee, plus the
+            //    chain's L1 data fee, read from the chain's oracle for this very transaction.
+            //    (Until 2026-12-22 the gas was multiplied by priceMultiplier to cover that fee.)
+            val l1 = try {
+                l1Fee((signedTransactionHex.removePrefix("0x").length + 1) / 2)
+            } catch (e: Exception) {
+                logger.error("$NOT_SPONSORED_TAG could not read the L1 fee for {} from {}", operationName, actualWalletAddress, e)
+                return TransactionResult(
+                    success = false,
+                    transactionHash = null,
+                    error = "Not sponsored: the chain's L1 fee could not be read, so the gas is not paid for. Try again.",
+                    contractAddress = decodedTx.to
+                )
+            }
+            val exactGasCost = baseGasCost.add(l1)
+            logger.info("Wallet must hold ${formatGasAmount(exactGasCost)}: gas ${formatGasAmount(baseGasCost)} plus L1 fee ${formatGasAmount(l1)}")
 
             // Calculate the service fee that will be charged by the contract
             // We need to check this upfront to ensure user has enough for gas + fee
@@ -244,7 +258,7 @@ class BlockchainRelayService(
             logger.info("Transaction requires: gasLimit=$userGasLimit, exactGasCost=$gasCostFormatted, serviceFee=$serviceFeeFormatted, transactionValue=$transactionValueFormatted, totalNeeded=$totalNeededFormatted")
 
             // Handle conditional funding if needed - pass exact gas cost separately
-            val fundingResult = conditionalFundingWithGas(actualWalletAddress, exactGasCost, decodedTx, operationName, clientCredentials)
+            val fundingResult = conditionalFundingWithGas(actualWalletAddress, exactGasCost, l1, decodedTx, operationName, clientCredentials)
             if (!fundingResult.success) {
                 return TransactionResult(
                     success = false,
@@ -461,23 +475,99 @@ class BlockchainRelayService(
         )
     }
 
-    suspend fun conditionalFunding(
-        walletAddress: String,
-        totalAmountNeededWei: BigInteger
-    ): TransactionResult {
-        val clientCredentials = try {
-            val requestAttributes = RequestContextHolder.currentRequestAttributes() as ServletRequestAttributes
-            requestAttributes.request.getAttribute("client.credentials") as? Credentials
-        } catch (e: Exception) {
-            logger.warn("Could not retrieve client credentials from request context: ${e.message}")
-            null
+    /** What a wallet must hold for a call ([wei]), or why it is given nothing ([refusal]). */
+    internal data class CallFunding(val wei: BigInteger?, val refusal: String?)
+
+    /** The call a wallet says it is about to send, in the shape a signed one is checked in. */
+    private fun statedCall(to: String, data: String, gasLimit: BigInteger, maxFeePerGas: BigInteger): RawTransaction =
+        RawTransaction.createTransaction(chainId, BigInteger.ZERO, gasLimit, to, BigInteger.ZERO, data, maxFeePerGas, maxFeePerGas)
+
+    /**
+     * The L1 data fee the chain will charge for a signed transaction of [signedSize] bytes, asked
+     * of the chain's own oracle (l1FeeOracleAddress; an OP Stack chain's GasPriceOracle). Zero
+     * where none is configured. The oracle answers with the fee's upper bound for that size.
+     */
+    private fun l1Fee(signedSize: Int): BigInteger {
+        val oracle = blockchainProperties.gas.l1FeeOracleAddress
+        if (oracle.isBlank()) return BigInteger.ZERO
+        val call = FunctionEncoder.encode(
+            Function("getL1FeeUpperBound", listOf(Uint256(signedSize.toLong())), listOf(object : TypeReference<Uint256>() {}))
+        )
+        val answer = web3j.ethCall(Transaction.createEthCallTransaction(null, oracle, call), DefaultBlockParameterName.LATEST).send()
+        if (answer.hasError() || (answer.value?.length ?: 0) < 66) {
+            throw IllegalStateException(answer.error?.message ?: "the oracle gave no answer")
         }
-        return conditionalFunding(walletAddress, totalAmountNeededWei, clientCredentials)
+        return BigInteger(answer.value.substring(2).take(64), 16)
+    }
+
+    /**
+     * What a wallet must hold to send the call [data] to [to], signed for [gasLimit] at
+     * [maxFeePerGas]: exactly gasLimit x maxFeePerGas, plus the L1 data fee.
+     *
+     * ⚠️ NOTHING IS ADDED. The chain takes a transaction only from a wallet holding its gas
+     *    limit at its maximum fee (and, on an OP Stack chain, the L1 fee), so that is what the
+     *    wallet is brought up to. The two numbers are the wallet's own, and are held to the
+     *    three limits a signed transaction is held to: validateGasLimits here (maximum fee per
+     *    gas, maximum cost), and simulationRefusal when a top-up is needed (the whole sum
+     *    against what a simulation says the call costs).
+     */
+    internal suspend fun walletMustHold(to: String, data: String, gasLimit: BigInteger, maxFeePerGas: BigInteger): CallFunding {
+        val call = statedCall(to, data, gasLimit, maxFeePerGas)
+        val valid = validateGasLimits(call, "wallet_funding")
+        if (!valid.success) return CallFunding(null, valid.error ?: "the gas asked for could not be checked.")
+        val l1 = try {
+            l1Fee(TransactionEncoder.encode(call).size + SIGNATURE_BYTES)
+        } catch (e: Exception) {
+            logger.error("$NOT_SPONSORED_TAG could not read the L1 fee for a call to {}", to, e)
+            return CallFunding(null, "the chain's L1 fee could not be read, so the gas is not paid for. Try again.")
+        }
+        return CallFunding(gasLimit.multiply(maxFeePerGas).add(l1), null)
+    }
+
+    /**
+     * Brings [walletAddress] up to what it must hold to send the call (see [walletMustHold]),
+     * or refuses. [clientCredentials] is the wallet the top-up is paid from.
+     *
+     * ⚠️ THIS IS NOT PROOF THE CALL IS HARMLESS. Against a contract the caller wrote, a
+     *    simulation says whatever its author wants. Which contract may be called is the
+     *    calling service's check, not this one's.
+     */
+    suspend fun fundForCall(
+        walletAddress: String,
+        to: String,
+        data: String,
+        gasLimit: BigInteger,
+        maxFeePerGas: BigInteger,
+        clientCredentials: Credentials?
+    ): TransactionResult {
+        fun refused(why: String?): TransactionResult {
+            logger.warn("$NOT_SPONSORED_TAG funding for a call from {} to {} REFUSED, nothing sent: {}", walletAddress, to, why)
+            return TransactionResult(success = false, transactionHash = null, error = "Not sponsored: $why", contractAddress = to)
+        }
+        return try {
+            val funding = walletMustHold(to, data, gasLimit, maxFeePerGas)
+            val wei = funding.wei ?: return refused(funding.refusal)
+            val held = web3j.ethGetBalance(walletAddress, DefaultBlockParameterName.LATEST).send().balance
+            if (held >= wei) {
+                logger.info("Wallet {} already holds {} wei, the {} it must hold for this call; nothing sent", walletAddress, held, wei)
+                return TransactionResult(success = true, transactionHash = null, error = null, contractAddress = null)
+            }
+            simulationRefusal(walletAddress, statedCall(to, data, gasLimit, maxFeePerGas), wei, wei.subtract(gasLimit.multiply(maxFeePerGas)))?.let { return refused(it) }
+            logger.info(
+                "FUNDING A CALL: wallet {} must hold {} wei ({} gas at {} wei, plus L1 fee {}) and holds {}",
+                walletAddress, wei, gasLimit, maxFeePerGas, wei.subtract(gasLimit.multiply(maxFeePerGas)), held
+            )
+            topUpTo(walletAddress, wei, clientCredentials)
+        } catch (e: Exception) {
+            logger.error("Error funding a call for {}", walletAddress, e)
+            TransactionResult(success = false, transactionHash = null, error = "Conditional funding failed: ${e.message}", contractAddress = null)
+        }
     }
 
     private suspend fun conditionalFundingWithGas(
         walletAddress: String,
         exactGasCost: BigInteger,
+        l1Fee: BigInteger,
         decodedTx: RawTransaction,
         operationName: String,
         clientCredentials: Credentials?
@@ -495,35 +585,15 @@ class BlockchainRelayService(
                 val baseAmountNeeded = totalNeededForTransaction.subtract(currentBalance)
 
                 // Money is about to leave, so first ask the chain what this transaction would do.
-                simulationRefusal(walletAddress, decodedTx, baseAmountNeeded)?.let { why ->
+                simulationRefusal(walletAddress, decodedTx, totalNeededForTransaction, l1Fee)?.let { why ->
                     logger.warn("$NOT_SPONSORED_TAG {} for {} REFUSED, nothing sent: {}", operationName, walletAddress, why)
                     return TransactionResult(success = false, transactionHash = null, error = "Not sponsored: $why", contractAddress = decodedTx.to)
                 }
 
-                // Calculate the service fee that will be charged on this amount
-                val estimatedFee = try {
-                    if (clientCredentials != null) {
-                        val contract = loadGasPayerContract(blockchainProperties.relayer.gasPayerContractAddress, clientCredentials)
-                        contract.calculateFee(baseAmountNeeded).send()
-                    } else {
-                        // Fallback: estimate 5% fee if no credentials available
-                        baseAmountNeeded.multiply(BigInteger.valueOf(5)).divide(BigInteger.valueOf(100))
-                    }
-                } catch (e: Exception) {
-                    logger.warn("Could not calculate service fee for funding, using estimate: ${e.message}")
-                    // Fallback: estimate 5% fee if contract call fails
-                    baseAmountNeeded.multiply(BigInteger.valueOf(5)).divide(BigInteger.valueOf(100))
-                }
-                
-                // We need to account for the fee when calculating how much to request
-                // If user needs X and there's a fee of F, we need to transfer (X + F) so user gets X
-                val gasAmountToTransfer = baseAmountNeeded.add(estimatedFee)
-                
-                val currentBalanceFormatted = formatGasAmount(currentBalance)
-                val totalNeededFormatted = formatGasAmount(totalNeededForTransaction)
-                val gasTransferFormatted = formatGasAmount(gasAmountToTransfer)
-                val estimatedFeeFormatted = formatGasAmount(estimatedFee)
-                logger.info("User has $currentBalanceFormatted, needs $totalNeededFormatted for transaction, transferring $gasTransferFormatted as gas (includes estimated fee $estimatedFeeFormatted)")
+                // The wallet is sent what it is short of. The contract's fee is added by
+                // transferGasToUser, on top; it is not the wallet's and is not added here.
+                val gasAmountToTransfer = baseAmountNeeded
+                logger.info("User has ${formatGasAmount(currentBalance)}, needs ${formatGasAmount(totalNeededForTransaction)} for transaction, transferring ${formatGasAmount(gasAmountToTransfer)}")
                 
                 val gasTransferResult = transferGasToUser(walletAddress, gasAmountToTransfer, clientCredentials)
                 if (!gasTransferResult.success) {
@@ -571,20 +641,12 @@ class BlockchainRelayService(
         }
     }
 
-    private suspend fun conditionalFunding(
+    /** Sends [walletAddress] what it is short of [adjustedAmountNeeded], if anything. */
+    private suspend fun topUpTo(
         walletAddress: String,
-        totalAmountNeededWei: BigInteger,
+        adjustedAmountNeeded: BigInteger,
         clientCredentials: Credentials?
     ): TransactionResult {
-        return try {
-            // Apply configured safety margin to funding amount
-            val multiplier = BigInteger.valueOf((blockchainProperties.gas.priceMultiplier * 100).toLong())
-            val adjustedAmountNeeded = totalAmountNeededWei.multiply(multiplier).divide(BigInteger.valueOf(100))
-
-            val originalAmountFormatted = formatGasAmount(totalAmountNeededWei)
-            val adjustedAmountFormatted = formatGasAmount(adjustedAmountNeeded)
-            logger.info("Applied gas price multiplier ${blockchainProperties.gas.priceMultiplier}x: requestedAmount=$originalAmountFormatted, fundingAmount=$adjustedAmountFormatted")
-
             // Check user's current AVAX balance
             val currentBalance = web3j.ethGetBalance(walletAddress, DefaultBlockParameterName.LATEST).send().balance
 
@@ -622,16 +684,7 @@ class BlockchainRelayService(
                 logger.info("User already has sufficient balance ($currentBalanceFormatted >= $totalNeededFormatted), skipping transfer")
             }
             
-            TransactionResult(success = true, transactionHash = null, error = null, contractAddress = null)
-        } catch (e: Exception) {
-            logger.error("Error during conditional funding", e)
-            TransactionResult(
-                success = false,
-                transactionHash = null,
-                error = "Conditional funding failed: ${e.message}",
-                contractAddress = null
-            )
-        }
+            return TransactionResult(success = true, transactionHash = null, error = null, contractAddress = null)
     }
 
     private suspend fun waitForBalanceUpdate(
@@ -739,17 +792,17 @@ class BlockchainRelayService(
      * 2025-08-07, simulated from the relayer, which fails for any call only the user may make):
      *
      *   - a call that would fail is not paid for;
-     *   - nor is one that asks for far more gas than it uses. The wallet is funded for the gas
-     *     LIMIT it signed, and what it does not use stays in the wallet: sign for a million,
-     *     use thirty thousand, keep the rest;
-     *   - nor is one whose [topUp] is out of proportion to what the call COSTS (the gas the
-     *     simulation uses, at the network's gas price).
+     *   - nor is one for which the wallet [mustHold] more than maxOverSimulatedCost times what
+     *     the call COSTS: the gas the simulation uses at the network's gas price, plus the
+     *     chain's L1 fee ([l1Fee]).
      *
-     * ⚠️ THE LAST RULE IS THE ONE THAT BOUNDS THE MONEY. Gas limit and gas price each have a
-     *    limit of their own, and on 2026-12-22 a wallet signed just inside both (a 21,220-gas
-     *    call for 40,000 gas at twice the price) and was paid five times the call's cost. A
-     *    wallet must hold limit x price for the chain to take its transaction, so the top-up
-     *    cannot be made smaller than the transaction signs for: the transaction is refused.
+     * ⚠️ THAT ONE PROPORTION BOUNDS THE MONEY, AND IS THE ONLY HEADROOM THERE IS. A wallet is
+     *    funded for the gas LIMIT it signs at the FEE it signs, and keeps what it does not burn.
+     *    Until 2026-12-22 the limit and the fee each had a proportion of its own (2x and 5x)
+     *    and a third covered the top-up (3x); a wallet signed just inside them and was paid
+     *    five times a call's cost. One figure for the whole sum cannot be stacked. It has to
+     *    leave room for a wallet's gas limit over its own estimate, its fee over the network's
+     *    price, and for either (or the L1 fee) moving before the transaction is sent.
      *
      * A simulation that cannot be run is a refusal, not a pass.
      *
@@ -760,39 +813,43 @@ class BlockchainRelayService(
      *    simulation says whatever its author wants. Which contract may be called is the
      *    calling service's check, not this one's.
      */
-    private fun simulationRefusal(sender: String, decodedTx: RawTransaction, topUp: BigInteger): String? {
+    private fun simulationRefusal(sender: String, decodedTx: RawTransaction, mustHold: BigInteger, l1Fee: BigInteger): String? {
         val to = decodedTx.to
         if (to.isNullOrBlank()) return "the transaction is not a call to a contract."
-        val used = try {
-            val estimate = web3j.ethEstimateGas(
-                org.web3j.protocol.core.methods.request.Transaction.createFunctionCallTransaction(
-                    sender, null, null, null, to, BigInteger.ZERO, decodedTx.data
-                )
-            ).send()
-            if (estimate.hasError()) {
-                return "the transaction would fail if it were sent (${estimate.error?.message ?: "no reason given"})."
-            }
-            estimate.amountUsed
-        } catch (e: Exception) {
-            logger.error("$NOT_SPONSORED_TAG could not simulate a transaction from {} to {}", sender, to, e)
-            return "the transaction could not be simulated, so its gas is not paid for. Try again."
-        }
-        val allowed = BigDecimal(used).multiply(BigDecimal.valueOf(blockchainProperties.gas.maxGasLimitOverEstimate)).toBigInteger()
-        if (decodedTx.gasLimit > allowed) {
-            return "the transaction asks for ${decodedTx.gasLimit} gas and would use about $used; up to $allowed is paid for."
-        }
+        val simulated = simulate(sender, to, decodedTx.data)
+        val used = simulated.used ?: return simulated.refusal
         val networkGasPrice = try {
             web3j.ethGasPrice().send().gasPrice
         } catch (e: Exception) {
             logger.error("$NOT_SPONSORED_TAG could not read the network's gas price for a top-up to {}", sender, e)
             return "the network's gas price could not be read, so the gas is not paid for. Try again."
         }
-        val cost = used.multiply(networkGasPrice)
-        val mostPaid = BigDecimal(cost).multiply(BigDecimal.valueOf(blockchainProperties.gas.maxTopUpOverSimulatedCost)).toBigInteger()
-        if (topUp > mostPaid) {
-            return "the wallet would need $topUp wei and the call costs about $cost wei at the network's gas price; up to $mostPaid is paid for. Sign it with a gas limit and gas price nearer to what it uses."
+        val cost = used.multiply(networkGasPrice).add(l1Fee)
+        val mostPaid = BigDecimal(cost).multiply(BigDecimal.valueOf(blockchainProperties.gas.maxOverSimulatedCost)).toBigInteger()
+        if (mustHold > mostPaid) {
+            return "the wallet would have to hold $mustHold wei for it (${decodedTx.gasLimit} gas at ${feePerGas(decodedTx)} wei) and the call costs about $cost wei ($used gas at the network's $networkGasPrice wei); up to $mostPaid is paid for. Sign it with a gas limit and fee nearer to what it uses."
         }
         return null
+    }
+
+    /** The gas a call uses ([used]), or why it is not paid for ([refusal]). */
+    private data class Simulated(val used: BigInteger?, val refusal: String?)
+
+    /** Simulates the call [data] to [to] from [sender] itself, with no value. */
+    private fun simulate(sender: String, to: String, data: String?): Simulated = try {
+        val estimate = web3j.ethEstimateGas(
+            org.web3j.protocol.core.methods.request.Transaction.createFunctionCallTransaction(
+                sender, null, null, null, to, BigInteger.ZERO, data
+            )
+        ).send()
+        if (estimate.hasError()) {
+            Simulated(null, "the transaction would fail if it were sent (${estimate.error?.message ?: "no reason given"}).")
+        } else {
+            Simulated(estimate.amountUsed, null)
+        }
+    } catch (e: Exception) {
+        logger.error("$NOT_SPONSORED_TAG could not simulate a transaction from {} to {}", sender, to, e)
+        Simulated(null, "the transaction could not be simulated, so its gas is not paid for. Try again.")
     }
 
     private fun decodeTransactionWithSender(signedTransactionHex: String, fallbackAddress: String): DecodedTransactionInfo {
@@ -806,99 +863,38 @@ class BlockchainRelayService(
         return DecodedTransactionInfo(decodedTx, senderAddress)
     }
 
-    suspend fun validateGasLimits(
-        decodedTx: RawTransaction,
-        operationName: String = "",
-        expectedGasLimit: BigInteger = BigInteger.ZERO
-    ): TransactionResult {
+    /**
+     * The two limits every sponsored transaction is held to, whatever its wallet holds: the most
+     * it may bid per gas (maxGasPriceWei) and the most it may cost in all (maxGasCostWei: its gas
+     * limit at that bid). Both are plain figures in wei from settings; nothing is asked of the
+     * network.
+     *
+     * The third and last limit, maxOverSimulatedCost, is in [simulationRefusal]: it needs a
+     * simulation, and is asked only when money is about to be sent.
+     */
+    suspend fun validateGasLimits(decodedTx: RawTransaction, operationName: String = ""): TransactionResult {
         return try {
-            logger.debug("Validating gas limits for transaction to: ${decodedTx.to}, operation: $operationName")
-            
-            val userProvidedGas = decodedTx.gasLimit
-            
-            // Get user's gas price from transaction
-            val userGasPrice = try {
-                decodedTx.gasPrice
-            } catch (e: UnsupportedOperationException) {
-                // EIP-1559 transaction
-                val transaction = decodedTx.transaction
-                if (transaction is org.web3j.crypto.transaction.type.Transaction1559) {
-                    transaction.maxFeePerGas
-                } else {
-                    gasProvider.gasPrice // Fallback
-                }
+            val gasPrice = feePerGas(decodedTx)
+            val maxGasPrice = BigInteger.valueOf(blockchainProperties.gas.maxGasPriceWei)
+            if (gasPrice > maxGasPrice) {
+                logger.warn("Gas price too high for {}: {} > {} wei per gas", operationName, gasPrice, maxGasPrice)
+                return TransactionResult(
+                    success = false,
+                    transactionHash = null,
+                    error = "Gas price too high: provided $gasPrice wei per gas, maximum allowed $maxGasPrice"
+                )
             }
-            
-            // Calculate total cost and check against maximum
-            val totalCost = userProvidedGas.multiply(userGasPrice)
+            val totalCost = decodedTx.gasLimit.multiply(gasPrice)
             val maxAllowedCost = BigInteger.valueOf(blockchainProperties.gas.maxGasCostWei)
-            
-            // Determine gas limit to validate against
-            val gasLimitToValidate = if (expectedGasLimit > BigInteger.ZERO) {
-                // Use operation-specific limit with 20% buffer for gas price fluctuations.
-                // ⚠️ AN EXPECTATION ONLY EVER TIGHTENS. It is the caller's own figure, so it is
-                //    never allowed to lift the configured maximum: a caller naming a huge
-                //    expectation would otherwise have no limit at all.
-                val bufferMultiplier = BigInteger.valueOf(120)
-                val divisor = BigInteger.valueOf(100)
-                expectedGasLimit.multiply(bufferMultiplier).divide(divisor)
-                    .min(BigInteger.valueOf(blockchainProperties.gas.maxGasLimit))
-            } else {
-                // Fall back to configured maximum gas limit
-                BigInteger.valueOf(blockchainProperties.gas.maxGasLimit)
-            }
-            
-            // Get current network gas price for comparison
-            val currentNetworkGasPrice = web3j.ethGasPrice().send().gasPrice
-            // Apply multiplier properly with decimal precision (e.g., 3.2 -> 320/100)
-            val multiplierScaled = (blockchainProperties.gas.maxGasPriceMultiplier * 100).toLong()
-            val maxAllowedGasPrice = currentNetworkGasPrice.multiply(BigInteger.valueOf(multiplierScaled)).divide(BigInteger.valueOf(100))
-            
-            val userGasPriceFormatted = formatGasAmount(userGasPrice)
-            val maxGasPriceFormatted = formatGasAmount(maxAllowedGasPrice)
-            val totalCostFormatted = formatGasAmount(totalCost)
-            val maxCostFormatted = formatGasAmount(maxAllowedCost)
-            
-            logger.info("Gas validation: operation=$operationName, userGasLimit=$userProvidedGas, expectedGasLimit=$expectedGasLimit, maxAllowedGasLimit=$gasLimitToValidate, userGasPrice=$userGasPriceFormatted, maxGasPrice=$maxGasPriceFormatted, totalCost=$totalCostFormatted, maxCost=$maxCostFormatted")
-
-            // Check total cost, whatever the caller expects (see above: an expectation only tightens)
             if (totalCost > maxAllowedCost) {
-                logger.warn("Transaction exceeds maximum cost: ${formatGasAmount(totalCost)} > ${formatGasAmount(maxAllowedCost)}")
+                logger.warn("Transaction exceeds maximum cost for {}: {} > {} wei", operationName, totalCost, maxAllowedCost)
                 return TransactionResult(
                     success = false,
                     transactionHash = null,
                     error = "Transaction cost too high: ${formatGasAmount(totalCost)}, maximum allowed ${formatGasAmount(maxAllowedCost)}"
                 )
             }
-
-            // Check gas limit against operation-specific or maximum limit
-            if (userProvidedGas > gasLimitToValidate) {
-                val errorMsg = if (expectedGasLimit > BigInteger.ZERO) {
-                    "Gas limit exceeds expected for operation '$operationName': provided ${formatGasAmount(userProvidedGas.multiply(userGasPrice))}, maximum allowed ${formatGasAmount(gasLimitToValidate.multiply(userGasPrice))} (includes 20% buffer)"
-                } else {
-                    "Gas limit too high: provided ${formatGasAmount(userProvidedGas.multiply(userGasPrice))}, maximum allowed ${formatGasAmount(gasLimitToValidate.multiply(userGasPrice))}"
-                }
-                logger.warn(errorMsg)
-                return TransactionResult(
-                    success = false,
-                    transactionHash = null,
-                    error = errorMsg
-                )
-            }
-
-            // Check gas price (prevent paying excessive gas prices)
-            if (userGasPrice > maxAllowedGasPrice) {
-                logger.warn("User provided excessive gas price: $userGasPrice > $maxAllowedGasPrice")
-                return TransactionResult(
-                    success = false,
-                    transactionHash = null,
-                    error = "Gas price too high: provided ${formatGasAmount(userGasPrice)}, maximum allowed ${formatGasAmount(maxAllowedGasPrice)} (current network: ${formatGasAmount(currentNetworkGasPrice)})"
-                )
-            }
-
-            logger.debug("Gas limits validation passed")
             TransactionResult(success = true, transactionHash = null)
-            
         } catch (e: Exception) {
             logger.error("Error validating gas limits", e)
             TransactionResult(
@@ -907,5 +903,12 @@ class BlockchainRelayService(
                 error = "Gas validation failed: ${e.message}"
             )
         }
+    }
+
+    /** What a transaction bids per gas: its gas price, or its maximum fee per gas. */
+    private fun feePerGas(tx: RawTransaction): BigInteger = try {
+        tx.gasPrice
+    } catch (e: UnsupportedOperationException) {
+        (tx.transaction as? org.web3j.crypto.transaction.type.Transaction1559)?.maxFeePerGas ?: gasProvider.gasPrice
     }
 }

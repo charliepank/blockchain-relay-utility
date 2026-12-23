@@ -51,8 +51,7 @@ class TopUpFromSimulationTest {
         8453L,
         BlockchainProperties().apply {
             relayer = RelayerProperties(gasPayerContractAddress = "0x1234567890123456789012345678901234567890")
-            // Production's own figures, so each transaction below passes every older limit.
-            gas = GasProperties(priceMultiplier = 1.1, maxGasLimit = 2_000_000, maxGasCostWei = 73_000_000_000_000, maxGasPriceMultiplier = 5.0)
+            gas = GasProperties(maxGasPriceWei = 50_000_000, maxGasCostWei = 73_000_000_000_000, maxOverSimulatedCost = 1.5)
         },
         null
     )
@@ -88,7 +87,7 @@ class TopUpFromSimulationTest {
         )
         // No client credentials: a top-up, if one is reached, fails for want of a wallet and
         // says so, which is how these tests tell "refused" from "went on to be topped up".
-        service.processTransactionWithGasTransfer(user.address, hex, "transferToken", BigInteger.ZERO, null)
+        service.processTransactionWithGasTransfer(user.address, hex, "transferToken", null)
     }
 
     @Test
@@ -117,26 +116,35 @@ class TopUpFromSimulationTest {
     fun `a call signed with an ordinary margin on gas and on price goes on to be topped up`() {
         walletHolds(0)
         simulationUses(50_000)
-        // 1.3 times the gas at 1.5 times the price: what a careful wallet signs.
-        val result = relay(gasLimit = 65_000, signedPrice = networkPrice * 3 / 2)
+        // 1.2 times the gas at 1.17 times the price, as the web app's wallet signs: 1.4 times the cost.
+        val result = relay(gasLimit = 60_000, signedPrice = 9_360_000)
 
         assertFalse(result.success)
         assertTrue(result.error!!.contains("credentials"), result.error)
     }
-
     @Test
-    fun `it is the top-up that is measured - a wallet short by a little is topped up whatever price it signed`() {
-        // Needs 60,000 x 32,000,000 x 1.1 = 2,112,000,000,000 and holds all but 100,000,000,000.
-        walletHolds(2_012_000_000_000)
+    fun `it is what the wallet must hold that is measured, however little of it is missing`() {
+        // Signed at four times the price: it must hold 1,920,000,000,000 and holds all but a little.
+        walletHolds(1_900_000_000_000)
         simulationUses(50_000)
         val result = relay(gasLimit = 60_000, signedPrice = networkPrice * 4)
 
         assertFalse(result.success)
-        assertTrue(result.error!!.contains("credentials"), result.error)
+        assertTrue(result.error!!.contains("costs about"), result.error)
+    }
+
+    @Test
+    fun `a price over the most that may be bid per gas is refused before anything is simulated`() {
+        walletHolds(0)
+        val result = relay(gasLimit = 60_000, signedPrice = 60_000_000)
+
+        assertFalse(result.success)
+        assertTrue(result.error!!.contains("Gas price too high"), result.error)
+        verify(web3j, never()).ethEstimateGas(any())
     }
 
     @Test
     fun `the proportion is a setting`() {
-        assertTrue(GasProperties().maxTopUpOverSimulatedCost == 3.0)
+        assertTrue(GasProperties().maxOverSimulatedCost == 1.5)
     }
 }

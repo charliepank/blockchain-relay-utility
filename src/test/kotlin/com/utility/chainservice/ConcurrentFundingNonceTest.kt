@@ -138,7 +138,7 @@ class ConcurrentFundingNonceTest {
         request.setAttribute("client.credentials", clientCredentials)
         RequestContextHolder.setRequestAttributes(ServletRequestAttributes(request))
         try {
-            service.conditionalFunding(wallet, requestedWei)
+            service.transferGasToUser(wallet, requestedWei, clientCredentials)
         } finally {
             RequestContextHolder.resetRequestAttributes()
         }

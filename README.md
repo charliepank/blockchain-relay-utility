@@ -42,7 +42,7 @@ This library provides **"gas station as a service"** functionality for any EVM-c
 2. **Authentication**: System validates API key and loads client's wallet configuration  
 3. **Balance Check**: Checks user's current native token balance on target blockchain
 4. **Smart Funding**: If insufficient, transfers only the needed amount + service fee via Gas Payer Contract
-5. **Balance Confirmation**: Waits for user's balance to update before forwarding the signed transaction (relay path only; `conditionalFunding` treats a successful top-up receipt as success and returns its transaction hash without waiting on the balance)
+5. **Balance Confirmation**: Waits for user's balance to update before forwarding the signed transaction (relay path only; `fundForCall` treats a successful top-up receipt as success and returns its transaction hash without waiting on the balance)
 6. **Transaction Submission**: Forwards original signed transaction unchanged to blockchain
 7. **Result**: Returns transaction hash and success/failure status
 
@@ -96,8 +96,7 @@ class MyController(
             blockchainService.processTransactionWithGasTransfer(
                 userWalletAddress = request.userAddress,
                 signedTransactionHex = request.signedTransactionHex,
-                operationName = "submit",
-                expectedGasLimit = BigInteger.ZERO  // Falls back to max limits
+                operationName = "submit"
             )
         }
         
@@ -189,11 +188,12 @@ blockchain:
   relayer:
     gasPayerContractAddress: "0x..." # Gas Payer Contract address
   gas:
-    priceMultiplier: 1.2           # Gas price multiplier for relayer transactions
+    priceMultiplier: 1.2           # What the RELAYER bids for its own transactions, x the network's gas price. Never applied to a top-up
     minimumGasPriceWei: 6          # Minimum gas price in wei
-    maxGasCostWei: 540000000       # Maximum total cost per transaction (security limit)
-    maxGasLimit: 1000000           # Fallback maximum gas limit when no operation-specific limit is provided
-    maxGasPriceMultiplier: 3       # Maximum gas price (3x current network price)
+    maxGasPriceWei: 50000000       # Limit 1 of 3: the most a sponsored transaction may bid per gas (default 0: nothing is sponsored until set)
+    maxGasCostWei: 540000000       # Limit 2 of 3: the most a sponsored transaction may cost in all (gas limit x its bid)
+    maxOverSimulatedCost: 1.5      # Limit 3 of 3: what a wallet must hold may be at most this many times what a simulation says the call costs
+    l1FeeOracleAddress: ""         # An OP Stack chain's GasPriceOracle (0x4200...000F on Base); blank where there is no L1 fee
   receipt:
     pollingIntervalMs: 1000        # How often to poll for the gas payer contract's tx receipt (default 1000)
     pollingAttempts: 120           # Polls before giving up (default 120, i.e. ~2 min at 1000ms)
@@ -264,8 +264,7 @@ class MyServiceController(
             blockchainService.processTransactionWithGasTransfer(
                 userWalletAddress = request.userAddress,
                 signedTransactionHex = request.signedTransactionHex,
-                operationName = "submitTransaction",
-                expectedGasLimit = BigInteger.valueOf(150000)  // From Foundry testing
+                operationName = "submitTransaction"
             )
         }
         
@@ -304,55 +303,22 @@ The utility provides these generic endpoints:
 
 ## Gas Validation and Management
 
-### Operation-Specific Gas Limits
+### The three limits
 
-The utility supports validating transactions against operation-specific gas limits defined by plugins. This prevents users from requesting excessive gas for operations.
+A sponsored transaction, signed (`processTransactionWithGasTransfer`) or stated
+(`fundForCall`), is held to three limits and no others:
 
-```kotlin
-// Plugin code with operation-specific gas limits
-val raiseDisputeGasLimit = BigInteger.valueOf(130000)  // Define expected gas for operation
+1. **`maxGasPriceWei`**: the most it may bid per gas (its gas price or maximum fee), in wei.
+2. **`maxGasCostWei`**: the most it may cost in all, its gas limit at that bid, in wei.
+3. **`maxOverSimulatedCost`**: a wallet is topped up only if what it must hold is at most this
+   many times what the call costs (the gas a simulation of it uses at the network's gas price,
+   plus the L1 fee). One figure for gas limit and fee together, and the only headroom there is.
 
-val result = runBlocking {
-    blockchainService.processTransactionWithGasTransfer(
-        userWalletAddress = request.userAddress,
-        signedTransactionHex = request.signedTransactionHex,
-        operationName = "raiseDispute",
-        expectedGasLimit = raiseDisputeGasLimit  // Validates against 130k + 20% buffer
-    )
-}
-```
-
-### Gas Validation Logic
-
-The utility performs three-tier gas validation:
-
-1. **Operation-specific validation** (when `expectedGasLimit > 0`):
-   - Validates user's gas limit against expectedGasLimit + 20% buffer
-   - Example: 130k expected → allows up to 156k
-   - Prevents requesting excessive gas for known operations
-
-2. **Fallback validation** (when `expectedGasLimit = 0`):
-   - Uses configured `maxGasLimit` (default 1M gas)
-   - Applied for unknown or unspecified operations
-   - Also checks total cost against `maxGasCostWei` limit
-
-3. **Always enforced checks**:
-   - **Total cost limit**: `gasLimit × gasPrice` must not exceed `maxGasCostWei`
-   - **Gas price limit**: User's gas price must not exceed `currentNetworkGasPrice × maxGasPriceMultiplier`
-   - **Gas limit check**: User's gas limit validated against operation-specific or maximum limits
-
-### Recommended Configuration
-
-For services using operation-specific limits, set restrictive fallback limits:
-
-```yaml
-blockchain:
-  gas:
-    maxGasLimit: 1  # Set very low so unspecified operations fail
-    maxGasCostWei: 1  # Forces use of operation-specific limits
-```
-
-This ensures all operations must provide explicit gas limits.
+What a wallet must hold is exactly its gas limit at its bid, plus the L1 data fee read from
+`l1FeeOracleAddress`. It is brought up to that and nothing is added. No limit is taken from the
+caller (the `expectedGasLimit` parameter is gone), and the per-number proportions
+(`maxGasLimit`, `maxGasPriceMultiplier`, `maxGasLimitOverEstimate`, `maxTopUpOverSimulatedCost`)
+and the amount-only `conditionalFunding` were removed in v9.
 
 ## Architecture
 
@@ -584,15 +550,12 @@ Three rules are held here, where the money leaves, whoever the caller is:
    top-up used to be sized as gas plus the transaction's own `value`: on 2026-12-22 that was
    used to empty a funding wallet with plain ETH transfers. Refused whatever the wallet holds.
 2. **Before a wallet is topped up, the transaction is simulated from its own sender**
-   (`eth_estimateGas`). It is refused if it would fail, if it cannot be simulated, or if it
-   asks for more than `max-gas-limit-over-estimate` (default 2) times the gas it uses, because
-   unused gas stays in the wallet. A wallet that already holds its gas is not simulated.
-3. **A top-up is held to what the call costs.** The top-up is at most
-   `max-top-up-over-simulated-cost` (default 3) times the gas the simulation uses at the network's
-   gas price. This bounds gas limit and gas price together: held one by one, a wallet could sign
-   just inside both and keep what it did not burn. A wallet must hold limit x price for the chain
-   to take its transaction, so the top-up cannot be smaller than the transaction signs for; a
-   transaction over the proportion is refused.
+   (`eth_estimateGas`). It is refused if it would fail or cannot be simulated. A wallet that
+   already holds its gas is not simulated.
+3. **What the wallet must hold is held to what the call costs**: at most
+   `max-over-simulated-cost` (default 1.5) times the gas the simulation uses at the network's
+   gas price, plus the L1 fee. This bounds gas limit and fee together; unused gas stays in the
+   wallet, so a transaction signed for more is refused, not trimmed.
 
 A refusal's `error` begins `Not sponsored:` and one WARN line beginning `NOT SPONSORED` is logged.
 

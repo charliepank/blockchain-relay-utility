@@ -146,7 +146,7 @@ class ConditionalFundingTest {
         balances(BigInteger.ZERO, BigInteger("374904319018"))
         receiptAfter(missingPolls = 0)
 
-        val result = service(properties(intervalMs = 10, attempts = 50)).conditionalFunding(userWallet, requestedWei)
+        val result = service(properties(intervalMs = 10, attempts = 50)).transferGasToUser(userWallet, requestedWei, clientCredentials)
 
         assertTrue(result.success, "A status-1 receipt proves the transfer; got error: ${result.error}")
         assertNull(result.error)
@@ -160,7 +160,7 @@ class ConditionalFundingTest {
         balances(BigInteger.ZERO, adjustedWei)
         receiptAfter(missingPolls = 0)
 
-        val result = service(properties(intervalMs = 10, attempts = 50)).conditionalFunding(userWallet, requestedWei)
+        val result = service(properties(intervalMs = 10, attempts = 50)).transferGasToUser(userWallet, requestedWei, clientCredentials)
 
         assertTrue(result.success, "error: ${result.error}")
         assertNotNull(result.transactionHash, "the gas tx hash must be given to the caller")
@@ -174,7 +174,7 @@ class ConditionalFundingTest {
         receiptAfter(missingPolls = 1)
 
         val started = System.currentTimeMillis()
-        val result = service(properties(intervalMs = 100, attempts = 50)).conditionalFunding(userWallet, requestedWei)
+        val result = service(properties(intervalMs = 100, attempts = 50)).transferGasToUser(userWallet, requestedWei, clientCredentials)
         val elapsed = System.currentTimeMillis() - started
 
         assertTrue(result.success, "error: ${result.error}")
@@ -188,7 +188,7 @@ class ConditionalFundingTest {
         receiptAfter(missingPolls = Int.MAX_VALUE)
 
         val started = System.currentTimeMillis()
-        val result = service(properties(intervalMs = 10, attempts = 3)).conditionalFunding(userWallet, requestedWei)
+        val result = service(properties(intervalMs = 10, attempts = 3)).transferGasToUser(userWallet, requestedWei, clientCredentials)
         val elapsed = System.currentTimeMillis() - started
 
         assertFalse(result.success)
@@ -201,21 +201,10 @@ class ConditionalFundingTest {
         balances(BigInteger.ZERO)
         receiptAfter(missingPolls = 0, status = "0x0")
 
-        val result = service(properties(intervalMs = 10, attempts = 50)).conditionalFunding(userWallet, requestedWei)
+        val result = service(properties(intervalMs = 10, attempts = 50)).transferGasToUser(userWallet, requestedWei, clientCredentials)
 
         assertFalse(result.success)
         assertNotNull(result.error)
-    }
-
-    @Test
-    fun `sufficient balance skips the transfer and is success with no hash`() = runBlocking {
-        balances(adjustedWei)
-
-        val result = service(properties(intervalMs = 10, attempts = 50)).conditionalFunding(userWallet, requestedWei)
-
-        assertTrue(result.success)
-        assertNull(result.transactionHash)
-        verify(web3j, never()).ethSendRawTransaction(any())
     }
 
     @Test

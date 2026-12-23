@@ -37,24 +37,33 @@ data class RelayerProperties(
 )
 
 data class GasProperties(
-    var priceMultiplier: Double = 1.2,  // Default: 120% of network gas price
+    // What the RELAYER bids for its own transactions (a top-up it sends), as a multiple of the
+    // network's gas price. It is never applied to what a wallet is sent.
+    var priceMultiplier: Double = 1.2,
     var minimumGasPriceWei: Long = 6,   // Default: 6 wei minimum
-    var maxGasCostWei: Long = 540_000_000,  // Default: ~$0.014 USD max total cost
-    var maxGasLimit: Long = 1_000_000,      // Default: 1M gas limit maximum
-    var maxGasPriceMultiplier: Double = 3.0,  // Default: 3x current network gas price maximum
-    // A wallet is topped up only for a transaction whose gas limit is at most this many times
-    // what a simulation of it uses. Wallets commonly sign for 1.2x to 1.5x their own estimate.
-    var maxGasLimitOverEstimate: Double = 2.0,
-    // A top-up is at most this many times what the call costs: the gas a simulation of it uses,
-    // at the network's gas price. It bounds gas limit and gas price TOGETHER; held one by one
-    // (2x and 5x) a wallet could be paid ten times a call's cost and keep what it did not burn.
-    var maxTopUpOverSimulatedCost: Double = 3.0,
+    // THE THREE LIMITS ON WHAT IS SPONSORED. There are no others.
+    //  1. The most a sponsored transaction may bid per gas, in wei. Zero until it is set:
+    //     a figure only means something on one chain, so there is no default that sponsors.
+    var maxGasPriceWei: Long = 0,
+    //  2. The most a sponsored transaction may cost in all (its gas limit at its bid), in wei.
+    var maxGasCostWei: Long = 540_000_000,
+    //  3. A wallet is topped up only if what it must hold for the transaction is at most this
+    //     many times what the call costs: the gas a simulation of it uses at the network's gas
+    //     price, plus the L1 fee. One figure for gas limit and fee TOGETHER, and the only
+    //     headroom there is.
+    var maxOverSimulatedCost: Double = 1.5,
+
     // The funding wallet's own top-up transaction (fundAndRelay) is signed for this many times
     // the gas a simulation of it uses. A chain takes a transaction only from a wallet holding
     // limit x price + value, so web3j's default limit of 9,000,000 stopped a funding wallet
     // that held enough for hundreds of top-ups from sending one (2026-12-22).
     // A top-up whose simulation fails, or cannot be run, is not sent.
-    var topUpGasLimitOverEstimate: Double = 1.5
+    var topUpGasLimitOverEstimate: Double = 1.5,
+    // The contract that quotes a transaction's L1 data fee (an OP Stack chain's GasPriceOracle,
+    // 0x420000000000000000000000000000000000000F on Base). A wallet funded for a call it has
+    // not yet signed (fundForCall) is sent that fee on top of its gas. Blank where the chain
+    // charges none.
+    var l1FeeOracleAddress: String = ""
 )
 
 
@@ -75,8 +84,8 @@ class UtilityAutoConfiguration(
     @jakarta.annotation.PostConstruct
     fun logConfiguration() {
         println("GAS CONFIGURATION DEBUG:")
-        println("  maxGasPriceMultiplier: ${blockchainProperties.gas.maxGasPriceMultiplier}")
-        println("  maxGasLimit: ${blockchainProperties.gas.maxGasLimit}")
+        println("  maxGasPriceWei: ${blockchainProperties.gas.maxGasPriceWei}")
+        println("  maxOverSimulatedCost: ${blockchainProperties.gas.maxOverSimulatedCost}")
         println("  maxGasCostWei: ${blockchainProperties.gas.maxGasCostWei}")
     }
 

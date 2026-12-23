@@ -121,13 +121,13 @@ class TopUpGasLimitTest {
         8453L,
         BlockchainProperties().apply {
             relayer = RelayerProperties(gasPayerContractAddress = gasPayerContract)
-            gas = GasProperties(priceMultiplier = 1.1)
+            gas = GasProperties()
             receipt = ReceiptProperties(pollingIntervalMs = 10, pollingAttempts = 50)
         },
         null
     )
 
-    private fun fund(wei: Long) = runBlocking { service().conditionalFunding(userWallet, BigInteger.valueOf(wei)) }
+    private fun fund(wei: Long) = runBlocking { service().transferGasToUser(userWallet, BigInteger.valueOf(wei), clientCredentials) }
 
     @Test
     fun `the top-up is signed for one and a half times the gas a simulation of it uses`() {

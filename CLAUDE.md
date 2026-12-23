@@ -32,7 +32,7 @@ The utility implements a plugin architecture where:
    - Sends `gasAmount + fee` to contract via `fundAndRelay(userAddress, gasAmount)`
    - Contract transfers `gasAmount` to user and retains fee automatically
    - The funding wallet's transactions are sent one at a time (`OneAtATimeTransactionManager`): nonce read, signing and broadcast are under one lock per wallet and chain, so overlapping top-ups cannot sign with the same nonce. A "nonce too low" from the node is read again once. The lock is per process
-4. **Balance Confirmation**: Waits for user's balance to update before forwarding (relay path, `processTransactionWithGasTransfer`, only). The fund-wallet path (`conditionalFunding`) treats a status-1 receipt as success and returns the receipt's transaction hash without waiting on the balance, because the user may spend the gas before a later balance read
+4. **Balance Confirmation**: Waits for user's balance to update before forwarding (relay path, `processTransactionWithGasTransfer`, only). The fund-wallet path (`fundForCall`) treats a status-1 receipt as success and returns the receipt's transaction hash without waiting on the balance, because the user may spend the gas before a later balance read
 5. **Transaction Forwarding**: Forwards original signed transaction unchanged to the blockchain
 6. **Receipt Waiting**: Monitors transaction status and provides success/failure results
 
@@ -79,11 +79,11 @@ blockchain:
   relayer:
     gas-payer-contract-address: "${GAS_PAYER_CONTRACT_ADDRESS}"
   gas:
-    price-multiplier: 1.2  # Multiply network gas price by this factor (default: 1.2)
+    price-multiplier: 1.2  # What the relayer bids for its OWN transactions, x network gas price (default: 1.2). Never applied to a top-up
     minimum-gas-price-wei: 6  # Minimum gas price in wei (default: 6)
     max-gas-cost-wei: 540000000  # Maximum total cost gasLimit*gasPrice in wei (default: ~$0.014)
-    max-gas-limit: 1000000  # Maximum gas limit allowed (default: 1M)
-    max-gas-price-multiplier: 3  # Maximum gas price as multiplier of current network price (default: 3x)
+    max-gas-price-wei: 50000000  # Most a sponsored transaction may bid per gas (default: 0, nothing sponsored until set)
+    max-over-simulated-cost: 1.5  # What a wallet must hold, as a multiple of what a simulation says the call costs (default: 1.5)
   receipt:
     polling-interval-ms: 1000  # Poll interval for receipts of the gas payer contract's own txs (default: 1000; web3j's own default is 15s)
     polling-attempts: 120  # Polls before giving up (default: 120, ~2 min total)
@@ -102,7 +102,7 @@ security:
 - **Gas Payer Contract Integration**: Uses a smart contract to transfer AVAX to user wallets while collecting service fees
 - Contract calculates fees automatically (percentage-based with minimum fee floor)
 - Backend pays `gasAmount + calculatedFee` to contract; contract transfers `gasAmount` to user and keeps fee
-- Three-tier validation: total cost limit, maximum gas limit, and maximum gas price multiplier
+- Three limits and no others: maximum gas price (wei), maximum total cost (wei), and what the wallet must hold as a multiple of the simulated cost. Nothing is added to a top-up
 
 ### API Key & IP Whitelist Security System
 - **Hot-Reloadable Configuration**: JSON configuration file that updates without server restart

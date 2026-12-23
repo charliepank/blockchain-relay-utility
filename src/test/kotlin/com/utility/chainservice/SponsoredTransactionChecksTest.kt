@@ -63,7 +63,7 @@ class SponsoredTransactionChecksTest {
         8453L,
         BlockchainProperties().apply {
             relayer = RelayerProperties(gasPayerContractAddress = "0x1234567890123456789012345678901234567890")
-            gas = GasProperties(maxGasCostWei = 73_000_000_000_000)
+            gas = GasProperties(maxGasPriceWei = 50_000_000, maxGasCostWei = 73_000_000_000_000, maxOverSimulatedCost = 1.5)
             receipt = ReceiptProperties(pollingIntervalMs = 1, pollingAttempts = 3)
         },
         null
@@ -109,10 +109,10 @@ class SponsoredTransactionChecksTest {
             )
         )
 
-    private fun relay(hex: String, expectedGasLimit: BigInteger = BigInteger.ZERO) = runBlocking {
+    private fun relay(hex: String) = runBlocking {
         // No client credentials: a top-up, if one is reached, fails for want of a wallet and
         // says so, which is how these tests tell "refused before funding" from "went to fund".
-        service.processTransactionWithGasTransfer(user.address, hex, "claimFunds", expectedGasLimit, null)
+        service.processTransactionWithGasTransfer(user.address, hex, "claimFunds", null)
     }
 
     private fun nothingSent() = verify(web3j, never()).ethSendRawTransaction(any())
@@ -162,7 +162,8 @@ class SponsoredTransactionChecksTest {
 
         assertFalse(result.success)
         assertTrue(result.error!!.contains("900000"), result.error)
-        assertTrue(result.error!!.contains("30000"), result.error)
+        assertTrue(result.error!!.contains("30000 gas"), result.error)
+        assertTrue(result.error!!.contains("costs about"), result.error)
         nothingSent()
     }
 
@@ -212,50 +213,27 @@ class SponsoredTransactionChecksTest {
         verify(web3j, never()).ethEstimateGas(any())
     }
 
-    // --- 3. the caller's expected gas limit ---
+    // --- 3. nothing is added to what the wallet must hold ---
 
     @Test
-    fun `a transaction asking for more gas than the caller expects is refused`() {
-        walletHolds(BigInteger.TEN.pow(18))
-        val result = relay(signed(gasLimit = 200_000), expectedGasLimit = BigInteger.valueOf(100_000))
+    fun `a wallet holding exactly its gas limit at its gas price is forwarded, and sent nothing`() {
+        // Until 2026-12-22 it had to hold 1.1 times that, and was topped up to it.
+        walletHolds(BigInteger.valueOf(60_000).multiply(gasPrice))
+        val result = relay(signed())
 
-        assertFalse(result.success)
-        assertTrue(result.error!!.contains("Gas limit exceeds expected"), result.error)
-        nothingSent()
+        assertTrue(result.success, result.error)
+        assertEquals(forwardedHash, result.transactionHash)
+        verify(web3j, never()).ethEstimateGas(any())
     }
 
     @Test
-    fun `naming a large expectation does not lift the configured maximum gas limit`() {
+    fun `a transaction that would cost more than any one transaction may is refused, whatever its wallet holds`() {
         walletHolds(BigInteger.TEN.pow(18))
-        val result = relay(signed(gasLimit = 1_500_000), expectedGasLimit = BigInteger.valueOf(5_000_000))
-
-        assertFalse(result.success)
-        nothingSent()
-    }
-
-    @Test
-    fun `naming an expectation does not lift the maximum total cost`() {
-        walletHolds(BigInteger.TEN.pow(18))
-        // 900,000 gas at 100 gwei is 9e16 wei, far over the 7.3e13 maximum, though within the limit.
-        val busyNetwork = requestOf(EthGasPrice().apply { result = "0x174876e800" })
-        whenever(web3j.ethGasPrice()).thenReturn(busyNetwork)
-        val dear = Numeric.toHexString(
-            TransactionEncoder.signMessage(
-                RawTransaction.createTransaction(BigInteger.ONE, BigInteger.TEN.pow(11), BigInteger.valueOf(900_000), contract, BigInteger.ZERO, CALL), 8453L, user
-            )
-        )
-        val result = relay(dear, expectedGasLimit = BigInteger.valueOf(900_000))
+        // 10,000,000 gas at 8,000,000 wei is 8e13 wei, over the 7.3e13 maximum.
+        val result = relay(signed(gasLimit = 10_000_000))
 
         assertFalse(result.success)
         assertTrue(result.error!!.contains("cost too high"), result.error)
         nothingSent()
-    }
-
-    @Test
-    fun `a transaction within the gas the caller expects is forwarded`() {
-        walletHolds(BigInteger.TEN.pow(18))
-        val result = relay(signed(gasLimit = 110_000), expectedGasLimit = BigInteger.valueOf(100_000))
-
-        assertTrue(result.success, result.error)
     }
 }

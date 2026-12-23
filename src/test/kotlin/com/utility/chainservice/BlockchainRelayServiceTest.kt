@@ -251,7 +251,7 @@ class BlockchainRelayServiceTest {
         val invalidSignedTxHex = "0xinvalid"
         val fallbackGasOperation = "transfer"
 
-        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, invalidSignedTxHex, fallbackGasOperation, BigInteger.ZERO)
+        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, invalidSignedTxHex, fallbackGasOperation)
 
         assertFalse(result.success)
         assertNull(result.transactionHash)
@@ -264,7 +264,7 @@ class BlockchainRelayServiceTest {
         val emptySignedTxHex = ""
         val fallbackGasOperation = "transfer"
 
-        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, emptySignedTxHex, fallbackGasOperation, BigInteger.ZERO)
+        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, emptySignedTxHex, fallbackGasOperation)
 
         assertFalse(result.success)
         assertNull(result.transactionHash)
@@ -277,7 +277,7 @@ class BlockchainRelayServiceTest {
         val minimalHex = "0x00"
         val fallbackGasOperation = "transfer"
 
-        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, minimalHex, fallbackGasOperation, BigInteger.ZERO)
+        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, minimalHex, fallbackGasOperation)
 
         assertFalse(result.success)
         assertNull(result.transactionHash)
@@ -529,7 +529,7 @@ class BlockchainRelayServiceTest {
         val userWallet = "0x123456789abcdef"
         val fallbackGasOperation = "transfer"
 
-        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, validTxHex, fallbackGasOperation, BigInteger.ZERO)
+        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, validTxHex, fallbackGasOperation)
 
         // This will fail because it tries to decode the transaction, but we're testing the exception path
         assertFalse(result.success)
@@ -543,7 +543,7 @@ class BlockchainRelayServiceTest {
         val validTxHex = "0xf86d01825208944592d8f8d7b001e72cb26a73e4fa1806a51ac79d880de0b6b3a7640000802ca0a6e628b78619a62d3e41ba18a97ed0d4d44f96b7b54d1a6cb62a3e6b6e8b3e12ea0a6e628b78619a62d3e41ba18a97ed0d4d44f96b7b54d1a6cb62a3e6b6e8b3e12e"
         val fallbackGasOperation = "transfer"
 
-        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, validTxHex, fallbackGasOperation, BigInteger.ZERO)
+        val result = blockchainRelayService.processTransactionWithGasTransfer(userWallet, validTxHex, fallbackGasOperation)
 
         assertFalse(result.success)
         assertNull(result.transactionHash)
@@ -803,8 +803,7 @@ class BlockchainRelayServiceTest {
             val result = blockchainRelayService.processTransactionWithGasTransfer(
                 "0x123456789abcdef", 
                 txHex, 
-                "transfer",
-                BigInteger.ZERO
+                "transfer"
             )
             
             assertFalse(result.success, "Should fail for: $description")
@@ -829,7 +828,7 @@ class BlockchainRelayServiceTest {
 
         // Expected gas from foundry is 130k, with 20% buffer = 156k
         val expectedGasLimit = BigInteger.valueOf(130000)
-        val result = blockchainRelayService.validateGasLimits(mockTx, "raiseDispute", expectedGasLimit)
+        val result = blockchainRelayService.validateGasLimits(mockTx, "raiseDispute")
 
         assertTrue(result.success) // 150k is within 156k limit
         assertNull(result.error)
@@ -851,7 +850,7 @@ class BlockchainRelayServiceTest {
 
         // Expected gas from foundry is 130k, with 20% buffer = 156k
         val expectedGasLimit = BigInteger.valueOf(130000)
-        val result = blockchainRelayService.validateGasLimits(mockTx, "raiseDispute", expectedGasLimit)
+        val result = blockchainRelayService.validateGasLimits(mockTx, "raiseDispute")
 
         assertFalse(result.success) // 200k exceeds 156k limit
         assertNotNull(result.error)
@@ -873,7 +872,7 @@ class BlockchainRelayServiceTest {
         whenever(gasPriceResponse.gasPrice).thenReturn(BigInteger.valueOf(20000000000L))
 
         // No expected gas limit provided (zero)
-        val result = blockchainRelayService.validateGasLimits(mockTx, "unknownOperation", BigInteger.ZERO)
+        val result = blockchainRelayService.validateGasLimits(mockTx, "unknownOperation")
 
         assertTrue(result.success) // 500k is within configured max of 1M
         assertNull(result.error)
@@ -967,7 +966,7 @@ class BlockchainRelayServiceTest {
         // This should pass because we have operation-specific gas limit (approveUSDC: 60000)
         // Total cost = 60000 * 5 = 300000 wei (much higher than fallback limit of 1 wei)
         val expectedGasLimit = BigInteger.valueOf(60000) // approveUSDC gas limit
-        val result = blockchainRelayService.validateGasLimits(mockTx, "approveUSDC", expectedGasLimit)
+        val result = blockchainRelayService.validateGasLimits(mockTx, "approveUSDC")
 
         assertTrue(result.success) // Should pass despite high cost
         assertNull(result.error)
@@ -989,7 +988,7 @@ class BlockchainRelayServiceTest {
 
         // This should fail because no operation-specific gas limit (falls back to 1 wei limit)
         // Total cost = 60000 * 5 = 300000 wei (exceeds fallback limit of 1 wei)
-        val result = blockchainRelayService.validateGasLimits(mockTx, "unknownOperation", BigInteger.ZERO)
+        val result = blockchainRelayService.validateGasLimits(mockTx, "unknownOperation")
 
         assertFalse(result.success) // Should fail due to high cost
         assertNotNull(result.error)
@@ -1013,7 +1012,7 @@ class BlockchainRelayServiceTest {
         whenever(gasPriceResponse.gasPrice).thenReturn(BigInteger.valueOf(1))
 
         // Total cost = 1 * 1 = 1 wei (exactly matches fallback limit)
-        val result = blockchainRelayService.validateGasLimits(mockTx, "unknownOperation", BigInteger.ZERO)
+        val result = blockchainRelayService.validateGasLimits(mockTx, "unknownOperation")
 
         assertFalse(result.success) // Should fail due to gas limit being too high for fallback
         assertNotNull(result.error)
